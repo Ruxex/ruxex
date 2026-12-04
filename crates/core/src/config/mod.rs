@@ -3695,7 +3695,8 @@ impl Config {
                 .map(Duration::from_millis)
                 .unwrap_or(DEFAULT_OPTIONAL_MCP_STARTUP_GRACE),
             project_doc_max_bytes: cfg.project_doc_max_bytes.unwrap_or(AGENTS_MD_MAX_BYTES),
-            tool_output_token_limit: Some(256),
+            // Let each model's catalog metadata choose how tool outputs are truncated.
+            tool_output_token_limit: None,
             agents_enabled,
             agent_max_threads,
             agent_default_subagent_model,

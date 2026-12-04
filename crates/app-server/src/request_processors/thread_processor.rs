@@ -4029,9 +4029,12 @@ impl ThreadRequestProcessor {
                 typesafe_overrides.approval_policy = Some(persisted_settings.approval_policy);
             }
             if !has_permission_override(request_overrides.as_ref(), typesafe_overrides) {
-                typesafe_overrides.persisted_permission_profile_id = persisted_settings
-                    .active_permission_profile
-                    .map(|profile| profile.id);
+                if let Some(profile) = persisted_settings.active_permission_profile {
+                    typesafe_overrides.persisted_permission_profile_id = Some(profile.id);
+                } else {
+                    typesafe_overrides.permission_profile =
+                        Some(persisted_settings.permission_profile);
+                }
             }
         }
         let state_db_ctx = self.state_db.clone()?;
@@ -4770,6 +4773,7 @@ impl ThreadRequestProcessor {
                 Some(PersistedResumeSettings {
                     approval_policy: snapshot.approval_policy,
                     active_permission_profile: snapshot.active_permission_profile,
+                    permission_profile: snapshot.permission_profile,
                 })
             } else {
                 None
@@ -4821,9 +4825,12 @@ impl ThreadRequestProcessor {
                 typesafe_overrides.approval_policy = Some(persisted_settings.approval_policy);
             }
             if restore_permission_profile {
-                typesafe_overrides.persisted_permission_profile_id = persisted_settings
-                    .active_permission_profile
-                    .map(|profile| profile.id);
+                if let Some(profile) = persisted_settings.active_permission_profile {
+                    typesafe_overrides.persisted_permission_profile_id = Some(profile.id);
+                } else {
+                    typesafe_overrides.permission_profile =
+                        Some(persisted_settings.permission_profile);
+                }
             }
         }
         // Derive a Config using the same logic as new conversation, honoring overrides if provided.
