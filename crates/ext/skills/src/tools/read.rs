@@ -32,6 +32,34 @@ use super::validate_handle;
 
 const TOOL_NAME: &str = "read";
 
+fn named_skill_index(
+    candidates: &[(
+        crate::catalog::SkillCatalogEntry,
+        super::SkillToolAuthoritySelector,
+        bool,
+    )],
+    name: &str,
+) -> Result<Option<usize>, ()> {
+    let named = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, (entry, _, _))| {
+            entry.is_model_visible()
+                && (entry.name == name || super::list::listed_name(&entry.name) == name)
+        })
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    if let Some(&first_index) = named.first()
+        && named.iter().skip(1).any(|&index| {
+            candidates[index].0.authority != candidates[first_index].0.authority
+                || candidates[index].0.id != candidates[first_index].0.id
+        })
+    {
+        return Err(());
+    }
+    Ok(named.first().copied())
+}
+
 #[derive(Deserialize, JsonSchema)]
 struct ReadArgs {
     package: String,
@@ -78,7 +106,7 @@ impl<'call> ToolExecutor<ToolCall<'call>> for ReadTool {
                 validate_handle("resource", resource, MAX_HANDLE_BYTES)?;
             }
 
-            let mut selected_skill = None;
+            let mut candidates = Vec::new();
             for selector in [
                 super::SkillToolAuthoritySelector::Orchestrator,
                 super::SkillToolAuthoritySelector::Executor,
@@ -91,21 +119,39 @@ impl<'call> ToolExecutor<ToolCall<'call>> for ReadTool {
                         .filter(|entry| entry.is_model_visible())
                         .collect::<Vec<_>>(),
                 );
-                if let Some(entry) = catalog.entries.into_iter().find(|entry| {
-                    entry.enabled
-                        && (entry.id.0 == args.package
-                            || alias_plan
-                                .as_ref()
-                                .and_then(|plan| plan.shorten(&entry.id.0))
-                                .is_some_and(|alias| alias == args.package))
+                for entry in catalog.entries {
+                    let package_matches = entry.id.0 == args.package
+                        || alias_plan
+                            .as_ref()
+                            .and_then(|plan| plan.shorten(&entry.id.0))
+                            .is_some_and(|alias| alias == args.package);
+                    if entry.enabled
                         && SkillToolAuthority::from_authority(&entry.authority)
                             .is_some_and(|authority| authority.selector() == selector)
-                }) {
-                    selected_skill = Some((entry, selector));
-                    break;
+                    {
+                        candidates.push((entry, selector, package_matches));
+                    }
                 }
             }
-            let Some((skill_entry, output_authority)) = selected_skill else {
+            let package_match = candidates
+                .iter()
+                .position(|(_, _, package_matches)| *package_matches);
+            let selected_index = if let Some(index) = package_match {
+                Some(index)
+            } else {
+                match named_skill_index(&candidates, &args.package) {
+                    Ok(index) => index,
+                    Err(()) => {
+                        return Err(FunctionCallError::RespondToModel(
+                        "skill name is ambiguous; use skills.list and pass the package for the intended skill"
+                            .to_string(),
+                    ));
+                    }
+                }
+            };
+            let Some((skill_entry, output_authority, _)) =
+                selected_index.map(|index| candidates.swap_remove(index))
+            else {
                 return Err(FunctionCallError::RespondToModel(
                     "skill package is not available".to_string(),
                 ));
@@ -287,6 +333,61 @@ impl<'call> ToolExecutor<ToolCall<'call>> for ReadTool {
 
             Ok(output)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::SkillAuthority;
+    use crate::catalog::SkillPackageId;
+    use crate::catalog::SkillResourceId;
+    use crate::catalog::SkillSourceKind;
+
+    fn candidate(
+        authority_id: &str,
+        package: &str,
+        name: &str,
+    ) -> (
+        crate::catalog::SkillCatalogEntry,
+        super::super::SkillToolAuthoritySelector,
+        bool,
+    ) {
+        (
+            crate::catalog::SkillCatalogEntry::new(
+                SkillPackageId(package.to_string()),
+                SkillAuthority::new(SkillSourceKind::Executor, authority_id),
+                name,
+                "description",
+                SkillResourceId::new(format!("skill://{package}/SKILL.md")),
+            ),
+            super::super::SkillToolAuthoritySelector::Executor,
+            false,
+        )
+    }
+
+    #[test]
+    fn display_names_resolve_at_the_listed_utf8_boundary() {
+        let name = format!(
+            "{}猫-more",
+            "a".repeat(crate::render::MAX_SKILL_NAME_BYTES - 1)
+        );
+        let candidates = vec![candidate("root", "skill://root/skill", &name)];
+
+        assert_eq!(
+            named_skill_index(&candidates, crate::tools::list::listed_name(&name)),
+            Ok(Some(0))
+        );
+    }
+
+    #[test]
+    fn duplicate_display_names_are_ambiguous() {
+        let candidates = vec![
+            candidate("root-a", "skill://root-a/lint", "lint-fix"),
+            candidate("root-b", "skill://root-b/lint", "lint-fix"),
+        ];
+
+        assert!(named_skill_index(&candidates, "lint-fix").is_err());
     }
 }
 

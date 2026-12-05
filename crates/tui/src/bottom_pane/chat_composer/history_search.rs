@@ -31,6 +31,7 @@ use ratatui::layout::Rect;
 use ratatui::style::Stylize;
 use ratatui::text::Line;
 use ratatui::text::Span;
+use unicode_segmentation::UnicodeSegmentation;
 
 use super::super::chat_composer_history::HistorySearchDirection;
 use super::super::chat_composer_history::HistorySearchResult;
@@ -440,9 +441,9 @@ impl ChatComposer {
 
         let mut folded = String::new();
         let mut folded_spans: Vec<(Range<usize>, Range<usize>)> = Vec::new();
-        for (original_start, ch) in text.char_indices() {
-            let original_range = original_start..original_start + ch.len_utf8();
-            for lower in ch.to_lowercase() {
+        for (original_start, grapheme) in text.grapheme_indices(true) {
+            let original_range = original_start..original_start + grapheme.len();
+            for lower in grapheme.chars().flat_map(char::to_lowercase) {
                 let folded_start = folded.len();
                 folded.push(lower);
                 folded_spans.push((folded_start..folded.len(), original_range.clone()));
@@ -465,7 +466,10 @@ impl ChatComposer {
             while folded_spans[end_span].0.end < folded_end {
                 end_span += 1;
             }
-            ranges.push(folded_spans[start_span].1.start..folded_spans[end_span].1.end);
+            let range = folded_spans[start_span].1.start..folded_spans[end_span].1.end;
+            if ranges.last() != Some(&range) {
+                ranges.push(range);
+            }
             search_from = folded_end;
         }
         ranges
@@ -524,5 +528,21 @@ impl ChatComposer {
             .saturating_add(query_width);
         let max_x = area.x.saturating_add(area.width.saturating_sub(1));
         Some((desired_x.min(max_x), area.y))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ChatComposer;
+
+    #[test]
+    fn history_search_highlights_extend_over_combining_graphemes() {
+        assert_eq!(
+            ChatComposer::case_insensitive_match_ranges(
+                "a\u{301}\u{301}b\u{301}\u{301}",
+                "\u{301}"
+            ),
+            vec![0..5, 5..10]
+        );
     }
 }

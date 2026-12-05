@@ -32,6 +32,7 @@ use rmcp::model::ElicitResult;
 use rmcp::model::ElicitationAction;
 use rmcp::model::Extensions;
 use rmcp::model::InitializeRequestParams;
+use rmcp::model::JsonRpcMessage;
 use rmcp::model::ListResourceTemplatesResult;
 use rmcp::model::ListResourcesResult;
 use rmcp::model::ListToolsResult;
@@ -46,13 +47,18 @@ use rmcp::model::RequestParamsMeta;
 use rmcp::model::ServerPeerInfo;
 use rmcp::model::ServerResult;
 use rmcp::service::ClientCacheConfig;
+use rmcp::service::ClientInitializeError;
+use rmcp::service::ClientLifecycleMode;
 use rmcp::service::ClientServiceExt;
 use rmcp::service::RequestHandle;
 use rmcp::service::RoleClient;
 use rmcp::service::RunningService;
+use rmcp::service::RxJsonRpcMessage;
 use rmcp::service::ServiceError;
+use rmcp::service::TxJsonRpcMessage;
 use rmcp::transport::AuthorizationManager;
 use rmcp::transport::StreamableHttpClientTransport;
+use rmcp::transport::Transport;
 use rmcp::transport::auth::AuthClient;
 use rmcp::transport::auth::AuthError;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
@@ -68,6 +74,7 @@ use tokio::sync::Mutex;
 use tokio::sync::Semaphore;
 use tokio::sync::watch;
 use tokio::time;
+use tokio_util::sync::CancellationToken;
 use tracing::instrument;
 use tracing::warn;
 
@@ -133,8 +140,145 @@ enum ClientState {
     Ready {
         service: Arc<RunningService<RoleClient, ElicitationClientService>>,
         oauth: Option<OAuthRuntime>,
+        session_expired: CancellationToken,
     },
     Closed,
+}
+
+struct SessionExpiryTransport<T> {
+    inner: T,
+    session_expired: CancellationToken,
+    service_cancellation: CancellationToken,
+}
+
+impl<T> Transport<RoleClient> for SessionExpiryTransport<T>
+where
+    T: Transport<RoleClient, Error = StreamableHttpError<StreamableHttpClientAdapterError>>
+        + 'static,
+{
+    type Error = T::Error;
+
+    fn send(
+        &mut self,
+        message: TxJsonRpcMessage<RoleClient>,
+    ) -> impl Future<Output = std::result::Result<(), Self::Error>> + Send + 'static {
+        let is_reply = matches!(
+            &message,
+            JsonRpcMessage::Response(_) | JsonRpcMessage::Error(_)
+        );
+        let send = self.inner.send(message);
+        let session_expired = self.session_expired.clone();
+        let service_cancellation = self.service_cancellation.clone();
+        async move {
+            let result = send.await;
+            if is_reply
+                && matches!(
+                    &result,
+                    Err(StreamableHttpError::Client(
+                        StreamableHttpClientAdapterError::SessionExpired404
+                    ))
+                )
+            {
+                session_expired.cancel();
+                service_cancellation.cancel();
+            }
+            result
+        }
+    }
+
+    async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleClient>> {
+        self.inner.receive().await
+    }
+
+    async fn close(&mut self) -> std::result::Result<(), Self::Error> {
+        if !self.session_expired.is_cancelled() {
+            return self.inner.close().await;
+        }
+        match time::timeout(Duration::from_secs(5), self.inner.close()).await {
+            Ok(result) => result,
+            Err(_) => {
+                warn!("timed out closing expired MCP session");
+                Ok(())
+            }
+        }
+    }
+}
+
+async fn serve_http_transport<T>(
+    service: ElicitationClientService,
+    transport: T,
+    lifecycle: ClientLifecycleMode,
+    session_expired: CancellationToken,
+) -> std::result::Result<RunningService<RoleClient, ElicitationClientService>, ClientInitializeError>
+where
+    T: Transport<RoleClient, Error = StreamableHttpError<StreamableHttpClientAdapterError>>
+        + 'static,
+{
+    let service_cancellation = CancellationToken::new();
+    rmcp::service::serve_client_with_lifecycle_and_ct(
+        service,
+        SessionExpiryTransport {
+            inner: transport,
+            session_expired,
+            service_cancellation: service_cancellation.clone(),
+        },
+        lifecycle,
+        service_cancellation,
+    )
+    .await
+}
+
+#[cfg(test)]
+mod session_expiry_transport_tests {
+    use super::*;
+    use rmcp::model::ErrorData;
+    use rmcp::model::JsonRpcError;
+    use rmcp::model::JsonRpcVersion2_0;
+
+    struct ExpiredReplyTransport;
+
+    impl Transport<RoleClient> for ExpiredReplyTransport {
+        type Error = StreamableHttpError<StreamableHttpClientAdapterError>;
+
+        fn send(
+            &mut self,
+            _message: TxJsonRpcMessage<RoleClient>,
+        ) -> impl Future<Output = std::result::Result<(), Self::Error>> + Send + 'static {
+            async {
+                Err(StreamableHttpError::Client(
+                    StreamableHttpClientAdapterError::SessionExpired404,
+                ))
+            }
+        }
+
+        async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleClient>> {
+            None
+        }
+
+        async fn close(&mut self) -> std::result::Result<(), Self::Error> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn expired_http_reply_marks_session_and_stops_its_service() {
+        let session_expired = CancellationToken::new();
+        let service_cancellation = CancellationToken::new();
+        let mut transport = SessionExpiryTransport {
+            inner: ExpiredReplyTransport,
+            session_expired: session_expired.clone(),
+            service_cancellation: service_cancellation.clone(),
+        };
+        let reply = JsonRpcMessage::Error(JsonRpcError {
+            jsonrpc: JsonRpcVersion2_0,
+            id: Some(RequestId::String(Arc::from("elicitation-1"))),
+            error: ErrorData::internal_error("elicitation reply rejected", None),
+        });
+
+        assert!(transport.send(reply).await.is_err());
+        assert!(session_expired.is_cancelled());
+        assert!(service_cancellation.is_cancelled());
+    }
 }
 
 /// Bearer authentication applied directly or by the selected HTTP transport.
@@ -614,7 +758,7 @@ impl RmcpClient {
             }
         };
 
-        let (service, oauth_runtime) = self
+        let (service, oauth_runtime, session_expired) = self
             .connect_pending_transport_with_initialize_retries(pending_transport, &context)
             .await?;
 
@@ -637,6 +781,7 @@ impl RmcpClient {
             *guard = ClientState::Ready {
                 service,
                 oauth: oauth_runtime.clone(),
+                session_expired,
             };
         }
 
@@ -930,9 +1075,32 @@ impl RmcpClient {
     }
 
     async fn service(&self) -> Result<Arc<RunningService<RoleClient, ElicitationClientService>>> {
+        let (service, expired) = self.current_service().await?;
+        if !expired {
+            return Ok(service);
+        }
+        self.reinitialize_after_session_expiry(&service, /*recovery_timeout*/ None)
+            .await?;
+        let (service, expired) = self.current_service().await?;
+        if expired {
+            return Err(ClientOperationError::Service(ServiceError::TransportClosed).into());
+        }
+        Ok(service)
+    }
+
+    async fn current_service(
+        &self,
+    ) -> Result<(
+        Arc<RunningService<RoleClient, ElicitationClientService>>,
+        bool,
+    )> {
         let guard = self.state.lock().await;
         match &*guard {
-            ClientState::Ready { service, .. } => Ok(Arc::clone(service)),
+            ClientState::Ready {
+                service,
+                session_expired,
+                ..
+            } => Ok((Arc::clone(service), session_expired.is_cancelled())),
             ClientState::Connecting { .. } => Err(anyhow!("MCP client not initialized")),
             ClientState::Closed => Err(anyhow!("MCP client is shut down")),
         }
@@ -962,8 +1130,14 @@ impl RmcpClient {
     pub async fn is_closed(&self) -> bool {
         let state = self.state.lock().await;
         match &*state {
-            ClientState::Ready { service, .. } => {
-                service.is_closed() || service.peer().is_transport_closed()
+            ClientState::Ready {
+                service,
+                session_expired,
+                ..
+            } => {
+                session_expired.is_cancelled()
+                    || service.is_closed()
+                    || service.peer().is_transport_closed()
             }
             ClientState::Connecting { .. } => false,
             ClientState::Closed => true,
@@ -1176,6 +1350,7 @@ impl RmcpClient {
     ) -> Result<(
         Arc<RunningService<RoleClient, ElicitationClientService>>,
         Option<OAuthRuntime>,
+        CancellationToken,
     )> {
         // Request IDs and remembered cancellations belong to this connection, including
         // when a failed initialization or expired HTTP session creates a new transport.
@@ -1201,6 +1376,7 @@ impl RmcpClient {
             TransportRecipe::InProcess { .. } | TransportRecipe::Stdio { .. } => None,
         };
         let lifecycle = self.protocol_mode.client_lifecycle();
+        let session_expired = CancellationToken::new();
         let (transport, oauth_runtime) = match pending_transport {
             PendingTransport::InProcess { transport } => (
                 client_service
@@ -1215,24 +1391,36 @@ impl RmcpClient {
                 None,
             ),
             PendingTransport::StreamableHttp { transport } => (
-                client_service
-                    .serve_with_lifecycle(capture_event_notifications(transport), lifecycle)
-                    .boxed(),
+                serve_http_transport(
+                    client_service.clone(),
+                    capture_event_notifications(transport),
+                    lifecycle,
+                    session_expired.clone(),
+                )
+                .boxed(),
                 None,
             ),
             PendingTransport::StreamableHttpWithOAuth {
                 transport,
                 oauth_runtime,
             } => (
-                client_service
-                    .serve_with_lifecycle(transport, lifecycle)
-                    .boxed(),
+                serve_http_transport(
+                    client_service.clone(),
+                    transport,
+                    lifecycle,
+                    session_expired.clone(),
+                )
+                .boxed(),
                 Some(oauth_runtime),
             ),
             PendingTransport::StreamableHttpWithAccessTokenOnly { transport } => (
-                client_service
-                    .serve_with_lifecycle(transport, lifecycle)
-                    .boxed(),
+                serve_http_transport(
+                    client_service,
+                    transport,
+                    lifecycle,
+                    session_expired.clone(),
+                )
+                .boxed(),
                 None,
             ),
         };
@@ -1271,7 +1459,7 @@ impl RmcpClient {
             .set_response_cache_config(ClientCacheConfig::disabled())
             .await;
 
-        Ok((Arc::new(service), oauth_runtime))
+        Ok((Arc::new(service), oauth_runtime, session_expired))
     }
 
     async fn run_service_operation<T, F, Fut>(
@@ -1284,11 +1472,21 @@ impl RmcpClient {
         F: Fn(Arc<RunningService<RoleClient, ElicitationClientService>>) -> Fut,
         Fut: std::future::Future<Output = std::result::Result<T, rmcp::service::ServiceError>>,
     {
+        let retry_deadline = timeout.map(|duration| Instant::now() + duration);
+        let (current_service, expired) = self.current_service().await?;
+        if expired {
+            let recovery_timeout = remaining_operation_timeout(label, timeout, retry_deadline)
+                .map_err(anyhow::Error::from)?;
+            self.reinitialize_after_session_expiry(&current_service, recovery_timeout)
+                .await?;
+        }
         let service = self.service().await?;
+        let operation_timeout = remaining_operation_timeout(label, timeout, retry_deadline)
+            .map_err(anyhow::Error::from)?;
         match Self::run_service_operation_with_transient_retries(
             Arc::clone(&service),
             label,
-            timeout,
+            operation_timeout,
             self.elicitation_pause_state.clone(),
             &operation,
         )
@@ -1296,12 +1494,17 @@ impl RmcpClient {
         {
             Ok(result) => Ok(result),
             Err(error) if Self::is_session_expired_404(&error) => {
-                self.reinitialize_after_session_expiry(&service).await?;
+                let recovery_timeout = remaining_operation_timeout(label, timeout, retry_deadline)
+                    .map_err(anyhow::Error::from)?;
+                self.reinitialize_after_session_expiry(&service, recovery_timeout)
+                    .await?;
                 let recovered_service = self.service().await?;
+                let retry_timeout = remaining_operation_timeout(label, timeout, retry_deadline)
+                    .map_err(anyhow::Error::from)?;
                 Self::run_service_operation_with_transient_retries(
                     recovered_service,
                     label,
-                    timeout,
+                    retry_timeout,
                     self.elicitation_pause_state.clone(),
                     &operation,
                 )
@@ -1432,6 +1635,7 @@ impl RmcpClient {
     async fn reinitialize_after_session_expiry(
         &self,
         failed_service: &Arc<RunningService<RoleClient, ElicitationClientService>>,
+        recovery_timeout: Option<Duration>,
     ) -> Result<()> {
         let _recovery_guard = self
             .session_recovery_lock
@@ -1461,8 +1665,12 @@ impl RmcpClient {
             .await
             .clone()
             .ok_or_else(|| anyhow!("MCP client cannot recover before initialize succeeds"))?;
+        let initialize_context = InitializeContext {
+            timeout: recovery_timeout.or(initialize_context.timeout),
+            ..initialize_context
+        };
         let pending_transport = Self::create_pending_transport(&self.transport_recipe).await?;
-        let (service, oauth_runtime) = self
+        let (service, oauth_runtime, session_expired) = self
             .connect_pending_transport_with_initialize_retries(
                 pending_transport,
                 &initialize_context,
@@ -1481,6 +1689,7 @@ impl RmcpClient {
             *guard = ClientState::Ready {
                 service,
                 oauth: oauth_runtime.clone(),
+                session_expired,
             };
         }
 

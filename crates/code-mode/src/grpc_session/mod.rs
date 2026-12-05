@@ -48,6 +48,9 @@ mod transport;
 
 type GrpcClient = CodeModeHostClient<GrpcTransport>;
 
+#[derive(Clone)]
+struct SessionAdmission;
+
 const SHUTDOWN_ERROR: &str = "code mode session is shutting down";
 
 fn inject_span_traceparent<T>(request: &mut tonic::Request<T>, span: &tracing::Span) {
@@ -109,6 +112,9 @@ impl GrpcCodeModeSessionProvider {
         let mut open_session_request = tonic::Request::new(grpc::OpenSessionRequest {
             cell_execution_limits,
         });
+        open_session_request
+            .extensions_mut()
+            .insert(SessionAdmission);
         inject_span_traceparent(&mut open_session_request, &open_session_span);
         let (lease, first) = async {
             let mut lease =

@@ -1475,7 +1475,6 @@ async fn find_thread_path_by_id_str_in_subdir(
             let limit = NonZero::new(1).unwrap();
             let options = file_search::FileSearchOptions {
                 limit,
-                compute_indices: false,
                 respect_gitignore: false,
                 ..Default::default()
             };
@@ -1653,6 +1652,27 @@ pub async fn find_rollout_path_by_rollout_id(
         }
     }
     Ok(None)
+}
+
+/// Locate every immutable copy of a rollout across active and archived storage.
+///
+/// Fork lineage readers use this when the preferred copy is truncated or damaged and another
+/// copy with the same rollout identity may still contain the inherited prefix.
+pub async fn find_rollout_paths_by_rollout_id(
+    ruxex_home: &Path,
+    rollout_id: RolloutId,
+) -> io::Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    for subdir in [SESSIONS_SUBDIR, ARCHIVED_SESSIONS_SUBDIR] {
+        visit_rollout_filenames::<()>(ruxex_home.join(subdir).as_path(), |file_name, path| {
+            if file_name.rollout_id() == rollout_id {
+                paths.push(path);
+            }
+            ControlFlow::Continue(())
+        })
+        .await?;
+    }
+    Ok(paths)
 }
 
 /// Extract the `YYYY/MM/DD` directory components from a rollout filename.

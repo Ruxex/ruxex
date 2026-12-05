@@ -18,6 +18,23 @@ use ruxex_utils_path_uri::PathUri;
 use std::collections::HashMap;
 use tempfile::tempdir;
 
+#[tokio::test]
+async fn linked_worktree_hooks_skip_root_ruxex_file() {
+    let tmp = tempdir().expect("tempdir");
+    let root_ruxex = tmp.path().join(".ruxex");
+    std::fs::write(&root_ruxex, "linked worktree pointer").expect("write root marker");
+    let hooks_folder = AbsolutePathBuf::from_absolute_path(tmp.path())
+        .expect("absolute hooks folder")
+        .join(".ruxex");
+
+    let config =
+        load_root_checkout_project_config(&TestFileSystem, &hooks_folder, /*is_trusted*/ true)
+            .await
+            .expect("a file at the root .ruxex path has no inherited hooks config");
+
+    assert_eq!(config, TomlValue::Table(toml::map::Map::new()));
+}
+
 pub(super) struct TestFileSystem;
 
 #[test]

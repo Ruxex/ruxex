@@ -259,7 +259,9 @@ const PROTECTED_ENV_VAR_PREFIX: &str = "RUXEX_";
 /// variables with names starting with `RUXEX_`.
 fn load_dotenv() {
     if let Ok(ruxex_home) = find_ruxex_home()
-        && let Ok(iter) = dotenvy::from_path_iter(ruxex_home.join(".env"))
+        && let dotenv_path = ruxex_home.join(".env")
+        && dotenv_path.is_file()
+        && let Ok(iter) = dotenvy::from_path_iter(dotenv_path)
     {
         set_filtered(iter);
     }
@@ -270,7 +272,15 @@ fn set_filtered<I>(iter: I)
 where
     I: IntoIterator<Item = Result<(String, String), dotenvy::Error>>,
 {
-    for (key, value) in iter.into_iter().flatten() {
+    for result in iter {
+        let (key, value) = match result {
+            Ok(entry) => entry,
+            // Invalid UTF-8 consumes the bad line. Other I/O errors may repeat.
+            Err(dotenvy::Error::Io(err)) if err.kind() != std::io::ErrorKind::InvalidData => {
+                break;
+            }
+            Err(_) => continue,
+        };
         if !key
             .to_ascii_uppercase()
             .starts_with(PROTECTED_ENV_VAR_PREFIX)
@@ -460,6 +470,7 @@ mod tests {
     use super::linux_sandbox_exe_path;
     #[cfg(unix)]
     use super::run_main_with_arg0_guard;
+    use super::set_filtered;
     #[cfg(unix)]
     use anyhow::ensure;
     use pretty_assertions::assert_eq;
@@ -678,5 +689,36 @@ mod tests {
 
         assert!(!dir.exists());
         Ok(())
+    }
+
+    #[test]
+    fn dotenv_loading_stops_after_persistent_io_error() {
+        let key = format!("ARG0_TEST_DOTENV_AFTER_IO_ERROR_{}", std::process::id());
+        unsafe { std::env::remove_var(&key) };
+
+        set_filtered(vec![
+            Err(dotenvy::Error::Io(std::io::Error::other(
+                "persistent read error",
+            ))),
+            Ok((key.clone(), "must-not-be-set".to_string())),
+        ]);
+
+        assert!(std::env::var_os(&key).is_none());
+    }
+
+    #[test]
+    fn dotenv_loading_continues_after_invalid_data() {
+        let key = format!("ARG0_TEST_DOTENV_AFTER_INVALID_DATA_{}", std::process::id());
+        unsafe { std::env::remove_var(&key) };
+
+        set_filtered(vec![
+            Err(dotenvy::Error::Io(std::io::Error::from(
+                std::io::ErrorKind::InvalidData,
+            ))),
+            Ok((key.clone(), "loaded".to_string())),
+        ]);
+
+        assert_eq!(std::env::var_os(&key).as_deref(), Some("loaded".as_ref()));
+        unsafe { std::env::remove_var(&key) };
     }
 }

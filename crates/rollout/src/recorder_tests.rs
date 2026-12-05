@@ -993,6 +993,55 @@ async fn list_threads_db_disabled_does_not_skip_paginated_items() -> std::io::Re
 }
 
 #[tokio::test]
+async fn list_threads_db_enabled_paginates_unindexed_ascending_recency() -> std::io::Result<()> {
+    let home = TempDir::new().expect("temp dir");
+    let config = test_config(home.path());
+    let oldest = write_session_file(home.path(), "2025-01-01T12-00-00", Uuid::from_u128(9004))?;
+    let newer = write_session_file(home.path(), "2025-01-02T12-00-00", Uuid::from_u128(9005))?;
+    let runtime = ruxex_state::StateRuntime::init(ruxex_state::SqliteConfig::new_for_testing(
+        home.path().abs(),
+    ))
+    .await
+    .expect("state db should initialize");
+    runtime
+        .mark_backfill_complete(/*last_watermark*/ None)
+        .await
+        .expect("backfill should be complete");
+
+    let page1 = RolloutRecorder::list_threads(
+        Some(runtime.clone()),
+        &config,
+        /*page_size*/ 1,
+        /*cursor*/ None,
+        ThreadSortKey::RecencyAt,
+        SortDirection::Asc,
+        &[],
+        /*cwd_filters*/ None,
+        /*search_term*/ None,
+    )
+    .await?;
+    assert_eq!(page1.items.len(), 1);
+    assert_eq!(page1.items[0].path, oldest);
+    let cursor = page1.next_cursor.clone().expect("cursor should be present");
+
+    let page2 = RolloutRecorder::list_threads(
+        Some(runtime),
+        &config,
+        /*page_size*/ 1,
+        Some(&cursor),
+        ThreadSortKey::RecencyAt,
+        SortDirection::Asc,
+        &[],
+        /*cwd_filters*/ None,
+        /*search_term*/ None,
+    )
+    .await?;
+    assert_eq!(page2.items.len(), 1);
+    assert_eq!(page2.items[0].path, newer);
+    Ok(())
+}
+
+#[tokio::test]
 async fn list_threads_db_enabled_preserves_metadata_for_missing_rollout_paths()
 -> std::io::Result<()> {
     let home = TempDir::new().expect("temp dir");

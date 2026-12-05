@@ -833,11 +833,28 @@ fn expand_unreadable_globs_with_ripgrep(
                 "unreadable glob `{pattern}` cannot be safely expanded; use a pattern with a non-root directory prefix"
             )));
         };
-        if search_root.as_path().is_dir() {
-            patterns_by_search_root
-                .entry(search_root)
-                .or_default()
-                .push(glob);
+        // Follow directory symlinks, but do not silently drop a deny rule when
+        // inspecting its search root fails. Only roots that cannot contain
+        // matches are safe to skip.
+        match fs::metadata(search_root.as_path()) {
+            Ok(metadata) if metadata.is_dir() => {
+                patterns_by_search_root
+                    .entry(search_root)
+                    .or_default()
+                    .push(glob);
+            }
+            Ok(_) => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) => {}
+            Err(err) => {
+                return Err(RuxexErr::Fatal(format!(
+                    "failed to inspect unreadable glob search root {}: {err}",
+                    search_root.display()
+                )));
+            }
         }
     }
 
@@ -2846,6 +2863,63 @@ mod tests {
             error.to_string(),
             "Fatal error: unreadable glob `/**/*.env` cannot be safely expanded; use a pattern with a non-root directory prefix"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_glob_root_metadata_errors_fail_closed() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let root = temp_dir.path().join("loop");
+        std::os::unix::fs::symlink(&root, &root).expect("create symlink loop");
+        let pattern = format!("{}/**/.env", root.display());
+        let error = expand_unreadable_globs_with_ripgrep(&[pattern], temp_dir.path(), None)
+            .expect_err("metadata errors must reject deny-glob expansion")
+            .to_string();
+
+        assert!(error.contains(&root.display().to_string()));
+        assert!(error.contains(&io::Error::from_raw_os_error(libc::ELOOP).to_string()));
+    }
+
+    #[test]
+    fn unreadable_globs_skip_absent_and_non_directory_roots() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let missing = temp_dir.path().join("missing");
+        let file = temp_dir.path().join("file");
+        fs::write(&file, "ordinary file").expect("write file");
+
+        for root in [missing, file.join("child"), file] {
+            let pattern = format!("{}/**/.env", root.display());
+            let paths = expand_unreadable_globs_with_ripgrep(&[pattern], temp_dir.path(), None)
+                .expect("roots without possible matches should be skipped");
+
+            assert!(paths.is_empty());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_globs_follow_symlink_roots() {
+        if !ripgrep_available() {
+            return;
+        }
+
+        let temp_dir = TempDir::new().expect("temp dir");
+        let root = temp_dir.path().join("data");
+        fs::create_dir(&root).expect("create directory");
+        let secret = root.join(".env");
+        fs::write(&secret, "secret").expect("write secret");
+        let link = temp_dir.path().join("link");
+        std::os::unix::fs::symlink(&root, &link).expect("create directory symlink");
+        let pattern = format!("{}/**/.env", link.display());
+
+        let paths = expand_unreadable_globs_with_ripgrep(&[pattern], temp_dir.path(), None)
+            .expect("expand deny glob");
+        let expected = [secret, link.join(".env")]
+            .into_iter()
+            .map(|path| AbsolutePathBuf::from_absolute_path_checked(path).expect("absolute path"))
+            .collect::<Vec<_>>();
+
+        assert_eq!(paths, expected);
     }
 
     #[test]

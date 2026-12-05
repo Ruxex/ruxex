@@ -121,6 +121,23 @@ fn prose_preview_resumes_after_fenced_code() {
 }
 
 #[test]
+fn adjacent_fences_resume_preview_when_the_blockquote_ends() {
+    let cwd = std::env::temp_dir();
+    let mut controller = StreamController::new(Some(40), &cwd, HistoryRenderMode::Rich);
+    controller.push("> ```text\n> quoted code\n");
+    controller.push("```rust\nlet x = 1;\n```\n");
+    controller.on_commit_tick_batch(usize::MAX);
+
+    controller.push("City");
+    assert_eq!(
+        visible_lines(controller.current_tail_lines()),
+        vec![Line::from("City")]
+    );
+    controller.push(" | Count\n--- | ---\nOslo | 2\n");
+    assert_eq!(controller.queued_lines(), 0);
+}
+
+#[test]
 fn prose_after_a_table_is_previewed_until_another_table_starts() {
     let cwd = std::env::temp_dir();
     let mut controller = StreamController::new(Some(40), &cwd, HistoryRenderMode::Rich);

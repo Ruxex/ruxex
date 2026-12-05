@@ -10,6 +10,7 @@ use rmcp::service::RunningService;
 use rmcp::transport::streamable_http_client::StreamableHttpError;
 use ruxex_exec_server::ExecServerError;
 use tokio::time;
+use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use crate::elicitation_client_service::ElicitationClientService;
@@ -31,6 +32,7 @@ impl RmcpClient {
     ) -> Result<(
         Arc<RunningService<RoleClient, ElicitationClientService>>,
         Option<OAuthRuntime>,
+        CancellationToken,
     )> {
         let timeout = initialize_context.timeout;
         let should_retry = match &initial_transport {

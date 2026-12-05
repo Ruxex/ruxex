@@ -13,7 +13,7 @@ use crate::transcript_reflow::TRANSCRIPT_REFLOW_DEBOUNCE;
 #[derive(Default)]
 pub(super) struct ScreenSizePolicy {
     pending_recheck_at: Option<Instant>,
-    pending_draw_size: Option<Size>,
+    pub(super) pending_draw_size: Option<Size>,
     deferred_size: Option<Size>,
 }
 
@@ -59,6 +59,17 @@ impl Tui {
             TuiEvent::Key(_) | TuiEvent::Paste(_) | TuiEvent::FocusLost
         ))
         .then_some(size);
+        Ok(size)
+    }
+
+    /// Resolve fresh terminal geometry for an immediate redraw outside the event loop.
+    ///
+    /// Preserve any scheduled settled-size recheck; early progress paints must not cancel it.
+    pub(crate) fn prepare_draw_size(&mut self) -> io::Result<Size> {
+        let pending_recheck_at = self.screen_size.pending_recheck_at;
+        let size = self.take_event_screen_size()?;
+        self.screen_size.pending_recheck_at = pending_recheck_at;
+        self.screen_size.pending_draw_size = Some(size);
         Ok(size)
     }
 

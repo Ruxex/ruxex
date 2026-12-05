@@ -100,17 +100,31 @@ fn config_error_from_ignored_toml_value_fields_for_source<T: DeserializeOwned>(
 
 pub(crate) fn ignored_toml_value_fields<T: DeserializeOwned>(value: TomlValue) -> Vec<Vec<String>> {
     let mut ignored_paths = Vec::new();
-    let result: Result<T, _> = serde_ignored::deserialize(value, |ignored_path| {
-        let path_segments = ignored_path_segments(&ignored_path);
-        if !path_segments.is_empty() {
-            ignored_paths.push(path_segments);
-        }
-    });
-    if result.is_err() {
+    if validate_toml_value::<T>(value, Some(&mut ignored_paths)).is_err() {
         return Vec::new();
     }
 
     ignored_paths
+}
+
+/// Keep the deserializer structure the same whether ignored paths are collected
+/// or only a typed validation error is needed.
+pub(crate) fn validate_toml_value<T: DeserializeOwned>(
+    value: TomlValue,
+    mut ignored_paths: Option<&mut Vec<Vec<String>>>,
+) -> Result<(), serde_path_to_error::Error<toml::de::Error>> {
+    let mut record_path = |ignored_path: serde_ignored::Path<'_>| {
+        let Some(ignored_paths) = &mut ignored_paths else {
+            return;
+        };
+        let path_segments = ignored_path_segments(&ignored_path);
+        if !path_segments.is_empty() {
+            ignored_paths.push(path_segments);
+        }
+    };
+    let deserializer = serde_ignored::Deserializer::new(value, &mut record_path);
+    serde_path_to_error::deserialize::<_, T>(deserializer)?;
+    Ok(())
 }
 
 pub(crate) fn unknown_feature_toml_value_field(value: &TomlValue) -> Option<String> {

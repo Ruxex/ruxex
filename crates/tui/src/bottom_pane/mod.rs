@@ -1027,6 +1027,11 @@ impl BottomPane {
         self.request_redraw();
     }
 
+    pub(crate) fn show_footer_flash(&mut self, line: Line<'static>, duration: Duration) {
+        self.composer.show_footer_flash(line, duration);
+        self.request_redraw();
+    }
+
     pub(crate) fn set_remote_image_urls(&mut self, urls: Vec<String>) {
         self.composer.set_remote_image_urls(urls);
         self.request_redraw();
@@ -1460,6 +1465,10 @@ impl BottomPane {
         self.pending_input_preview.rejected_steers = rejected_steers;
         self.pending_input_preview.queued_messages = queued;
         self.request_redraw();
+    }
+
+    pub(crate) fn take_painted_steer_hint(&self) -> bool {
+        self.pending_input_preview.take_painted_steer_hint()
     }
 
     /// Update the inactive-thread approval list shown above the composer.

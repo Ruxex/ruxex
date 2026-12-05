@@ -87,7 +87,7 @@ impl LocalThreadStore {
             };
             let (rollout_id, rollout_path) = match (next_rollout_id, initial_path.take()) {
                 (Some(rollout_id), _) => {
-                    let rollout_path = resolve_rollout_path_by_id(self, rollout_id)
+                    let rollout_path = resolve_rollout_path_by_id(self, rollout_id, end.as_ref())
                         .await?
                         .ok_or_else(|| malformed_lineage(rollout_id, "missing source rollout"))?;
                     (rollout_id, rollout_path)
@@ -211,12 +211,45 @@ impl LocalThreadStore {
 async fn resolve_rollout_path_by_id(
     store: &LocalThreadStore,
     rollout_id: ThreadId,
+    inherited_end: Option<&HistoryPosition>,
 ) -> ThreadStoreResult<Option<PathBuf>> {
-    ruxex_rollout::find_rollout_path_by_rollout_id(store.config.ruxex_home.as_path(), rollout_id)
+    let paths = ruxex_rollout::find_rollout_paths_by_rollout_id(
+        store.config.ruxex_home.as_path(),
+        rollout_id,
+    )
+    .await
+    .map_err(|err| ThreadStoreError::Internal {
+        message: format!("failed to locate rollout {rollout_id}: {err}"),
+    })?;
+    let Some(inherited_end) = inherited_end else {
+        return Ok(paths.into_iter().next());
+    };
+    let mut first_path = None;
+    for path in paths {
+        first_path.get_or_insert_with(|| path.clone());
+        let path_for_read = path.clone();
+        let cutoff = inherited_end.end_byte_offset;
+        let readable = tokio::task::spawn_blocking(move || {
+            ruxex_rollout::rollout_contains_prefix(&path_for_read, cutoff)
+        })
         .await
         .map_err(|err| ThreadStoreError::Internal {
-            message: format!("failed to locate rollout {rollout_id}: {err}"),
-        })
+            message: format!("failed to join inherited rollout validation: {err}"),
+        })?;
+        if readable.unwrap_or(false) {
+            let meta = ruxex_rollout::read_session_meta_line(path.as_path())
+                .await
+                .map_err(|err| ThreadStoreError::Internal {
+                    message: format!("failed to read lineage metadata {}: {err}", path.display()),
+                })?;
+            if meta.meta.id == inherited_end.thread_id {
+                return Ok(Some(path));
+            }
+        }
+    }
+    // Preserve the original error path when no copy can supply the frozen prefix. The caller's
+    // existing validation then reports the precise lineage error for that preferred copy.
+    Ok(first_path)
 }
 
 #[derive(Clone, Copy)]

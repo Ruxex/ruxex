@@ -101,11 +101,40 @@ fn file_match_to_row(file_match: &FileMatch) -> SearchResult {
         display_name: file_match.path.to_string_lossy().to_string(),
         description: None,
         mention_type,
-        selection: Selection::File(file_match.path.clone()),
+        selection: Selection::File {
+            path: file_match.path.clone(),
+            full_path: file_match.full_path(),
+        },
         match_indices: file_match
             .indices
             .as_ref()
             .map(|indices| indices.iter().map(|idx| *idx as usize).collect()),
         score: file_match.score as i32,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn file_selection_preserves_search_root_for_image_attachment() {
+        let file_match = FileMatch {
+            score: 1,
+            path: "images/picture.png".into(),
+            match_type: MatchType::File,
+            root: "/workspace/project".into(),
+            indices: None,
+        };
+
+        let row = file_match_to_row(&file_match);
+        assert_eq!(row.display_name, "images/picture.png");
+        assert!(matches!(
+            row.selection,
+            Selection::File { path, full_path }
+                if path == PathBuf::from("images/picture.png")
+                    && full_path == PathBuf::from("/workspace/project/images/picture.png")
+        ));
     }
 }

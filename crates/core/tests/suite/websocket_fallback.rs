@@ -207,7 +207,7 @@ async fn websocket_fallback_hides_first_websocket_retry_stream_error() -> Result
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn websocket_fallback_is_sticky_across_turns() -> Result<()> {
+async fn websocket_fallback_retries_on_a_later_turn() -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     let server = responses::start_mock_server().await;
@@ -245,11 +245,10 @@ async fn websocket_fallback_is_sticky_across_turns() -> Result<()> {
         .filter(|req| req.method == Method::POST && req.url.path().ends_with("/responses"))
         .count();
 
-    // WebSocket attempts all happen on the first turn:
-    // 1 deferred request prewarm attempt (startup) + 3 stream attempts
-    // (initial try + 2 retries) before fallback.
-    // Fallback is sticky, so the second turn stays on HTTP and adds no websocket attempts.
-    assert_eq!(websocket_attempts, 4);
+    // The first turn performs one deferred prewarm and three stream attempts before using HTTP.
+    // Its fallback remains active through that turn; the second turn is allowed to retry WebSocket
+    // and then falls back to HTTP again when the mock endpoint remains unavailable.
+    assert_eq!(websocket_attempts, 7);
     assert_eq!(http_attempts, 2);
     assert_eq!(response_mock.requests().len(), 2);
 

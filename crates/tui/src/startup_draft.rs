@@ -113,6 +113,7 @@ impl StartupDraft {
         let tui = Tui::new(
             initialized_terminal.terminal,
             initialized_terminal.enhanced_keys_supported,
+            initialized_terminal.alternate_scroll_enabled,
             initialized_terminal.stderr_guard,
             brand_profile,
         );

@@ -44,10 +44,8 @@ struct PreviousLineState {
 
 /// Incremental scanner for table holdback state on append-only source streams.
 ///
-/// `push_source_chunk` must receive source in the same order it will be
-/// appended to the stream. The scanner stores byte offsets into that logical
-/// source buffer, so feeding chunks out of order would make later tail
-/// boundaries point at the wrong rendered region.
+/// `scan` receives the full source and the renderer's completed prefix length.
+/// The scanner stores byte offsets into that logical source buffer.
 pub(super) struct TableHoldbackScanner {
     source_offset: usize,
     fence_tracker: FenceTracker,
@@ -98,14 +96,21 @@ impl TableHoldbackScanner {
             && self.fence_tracker.kind() == FenceKind::Outside
     }
 
-    /// Advance the scanner with newly committed source.
-    ///
-    /// Chunks are expected to contain only source that is now safe to commit
-    /// into `raw_source`, typically newline-terminated lines from the
-    /// streaming collector. Partial rows are intentionally excluded so the
-    /// scanner never treats an unfinished table row as a stable structural
-    /// signal.
-    pub(super) fn push_source_chunk(&mut self, source_chunk: &str) {
+    /// Scan newly committed source, releasing holdback for completed blocks.
+    pub(super) fn scan(&mut self, source: &str, completed_source_len: usize) {
+        let holdback_start = match self.state() {
+            TableHoldbackState::Confirmed { table_start } => Some(table_start),
+            TableHoldbackState::PendingHeader { header_start } => Some(header_start),
+            TableHoldbackState::None => None,
+        };
+        // A new top-level block can start at the next delta, ending a quoted fence.
+        if self.source_offset <= completed_source_len
+            || holdback_start.is_some_and(|start| start < completed_source_len)
+        {
+            self.reset();
+            self.source_offset = completed_source_len;
+        }
+        let source_chunk = &source[self.source_offset..];
         if source_chunk.is_empty() {
             return;
         }

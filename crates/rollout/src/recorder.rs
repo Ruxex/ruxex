@@ -528,9 +528,15 @@ impl RolloutRecorder {
         // unfiltered listings.
         let fs_page = match sort_direction {
             SortDirection::Asc => {
+                // An extra unindexed rollout supplies the cursor after the DB page fills.
+                let scan_size = if sort_key == ThreadSortKey::RecencyAt && state_db_ctx.is_some() {
+                    page_size.saturating_add(1)
+                } else {
+                    page_size
+                };
                 list_threads_from_files_asc(
                     ruxex_home,
-                    page_size,
+                    scan_size,
                     cursor,
                     sort_key,
                     allowed_sources,
@@ -1200,8 +1206,8 @@ fn page_from_filesystem_scan(
     sort_key: ThreadSortKey,
 ) -> ThreadsPage {
     match sort_direction {
-        SortDirection::Asc => page,
-        SortDirection::Desc => truncate_fs_page(page, page_size, sort_key),
+        SortDirection::Asc if sort_key != ThreadSortKey::RecencyAt => page,
+        SortDirection::Asc | SortDirection::Desc => truncate_fs_page(page, page_size, sort_key),
     }
 }
 

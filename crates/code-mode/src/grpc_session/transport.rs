@@ -1,11 +1,13 @@
 use std::io;
 
 use http_body_util::BodyExt;
+use reqwest::StatusCode;
 use ruxex_code_mode_protocol::grpc::code_mode_host_client::CodeModeHostClient;
 use ruxex_code_mode_protocol::host::MAX_FRAME_BYTES;
 use ruxex_http_client::ClientRouteClass;
 use ruxex_http_client::HttpClientFactory;
 use tonic::body::Body;
+use tonic::codegen::Bytes;
 use tonic::codegen::http::Request;
 use tonic::codegen::http::Response;
 use tonic::codegen::http::Uri;
@@ -15,6 +17,7 @@ use tower::service_fn;
 use tower::util::BoxCloneSyncService;
 
 use super::GrpcClient;
+use super::SessionAdmission;
 
 pub(super) type GrpcTransport = BoxCloneSyncService<Request<Body>, Response<Body>, io::Error>;
 
@@ -101,6 +104,8 @@ impl SharedTransport {
                         let transport = service_fn(move |request: Request<Body>| {
                             let client = client.clone();
                             async move {
+                                let admission =
+                                    request.extensions().get::<SessionAdmission>().is_some();
                                 let request = request.map(|body| {
                                     reqwest::Body::wrap_stream(body.into_data_stream())
                                 });
@@ -108,6 +113,15 @@ impl SharedTransport {
                                     reqwest::Request::try_from(request).map_err(io::Error::other)?;
                                 let response: Response<reqwest::Body> =
                                     client.execute(request).await.map_err(io::Error::other)?.into();
+                                if admission && response.status() == StatusCode::SERVICE_UNAVAILABLE
+                                {
+                                    // Keep headers and trailers for tonic to map the gRPC status.
+                                    return Ok(response.map(|body| {
+                                        Body::new(body.map_frame(|frame| {
+                                            frame.map_data(|_| Bytes::new())
+                                        }))
+                                    }));
+                                }
                                 Ok::<_, io::Error>(response.map(Body::new))
                             }
                         });

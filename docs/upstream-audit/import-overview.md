@@ -9,6 +9,7 @@ This overview is a generated and manually curated planning ledger for the audite
 - Audited commits: 1626
 - Detailed commit membership and ledger links: [`import-plan.md`](./import-plan.md)
 - Per-date source of truth: the `YYYY-MM-DD.md` ledgers in this directory.
+- Supplemental inventory: 1,819 commits dated 2026-10-26 through 2026-11-30 have date entries and preliminary title/path triage; the 107 bug-title candidates received content and Ruxex-area review. Of 107 bug-title candidates, 47 are retained bug fixes, 4 are review-gated, 23 are deferred, and 33 are excluded. These totals are separate from the completed historical audit totals below; line-level source review remains required before adaptation.
 
 ## Decision overview
 

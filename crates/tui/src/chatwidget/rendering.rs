@@ -178,6 +178,22 @@ impl ChatWidget {
     pub(crate) fn note_rendered_width(&self, width: u16) {
         self.last_rendered_width.set(Some(width));
     }
+
+    /// Reset render evidence before a frame; offscreen layout passes do not count.
+    pub(crate) fn begin_steer_hint_draw(&self) {
+        self.bottom_pane.take_painted_steer_hint();
+    }
+
+    /// Only a hint visible in the completed frame may change interrupt-key routing.
+    pub(crate) fn finish_steer_hint_draw(&mut self) {
+        self.turn_lifecycle.steer_hint = if self.bottom_pane.take_painted_steer_hint()
+            && self.bottom_pane.no_modal_or_popup_active()
+        {
+            SteerHint::Pending
+        } else {
+            SteerHint::Hidden
+        };
+    }
 }
 
 struct TranscriptAreaRenderable<'a> {

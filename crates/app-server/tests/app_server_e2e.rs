@@ -7,6 +7,9 @@
 #[path = "suite/ruxex/collaboration_mode_list.rs"]
 mod collaboration_mode_list;
 #[rustfmt::skip]
+#[path = "suite/ruxex/config_read.rs"]
+mod config_read;
+#[rustfmt::skip]
 #[path = "suite/ruxex/connection_handling_websocket.rs"]
 mod connection_handling_websocket;
 #[cfg(unix)]
@@ -53,3 +56,6 @@ mod thread_token_usage;
 #[rustfmt::skip]
 #[path = "suite/ruxex/user_verification.rs"]
 mod user_verification;
+#[rustfmt::skip]
+#[path = "suite/fuzzy_file_search.rs"]
+mod fuzzy_file_search;

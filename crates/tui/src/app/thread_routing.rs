@@ -1215,6 +1215,8 @@ impl App {
     ) -> Option<ThreadSessionState> {
         let mut session = self.primary_session_configured.clone()?;
         session.thread_id = thread_id;
+        // The primary session supplies defaults; the new thread owns its lineage.
+        session.set_fork_parent(notification.thread.forked_from_id.as_deref());
         session.thread_name = notification.thread.name.clone();
         session
             .set_cwd_retargeting_implicit_runtime_workspace_root(notification.thread.cwd.clone());
@@ -1402,6 +1404,8 @@ impl App {
         if should_buffer_initial_replay {
             self.app_event_tx
                 .send(AppEvent::EndInitialHistoryReplayBuffer);
+            self.app_event_tx
+                .send(AppEvent::RestoreBackgroundTerminals(thread_id));
         }
         let pending = std::mem::take(&mut self.pending_primary_events);
         for pending_event in pending {
@@ -1691,6 +1695,11 @@ impl App {
         if should_buffer_replay {
             self.app_event_tx
                 .send(AppEvent::EndInitialHistoryReplayBuffer);
+            self.app_event_tx.send(AppEvent::RestoreBackgroundTerminals(
+                self.chat_widget
+                    .thread_id()
+                    .expect("replayed session has a thread id"),
+            ));
         }
         if recovered_input.is_some() {
             let mode = has_resumed_collaboration_mode
@@ -1941,7 +1950,9 @@ impl App {
             && self.startup_protected_input_boundary
         {
             self.chat_widget.pre_draw_tick();
-            self.render_chat_widget_frame(tui, tui.terminal.last_known_screen_size)?;
+            let screen_size = tui.prepare_draw_size()?;
+            self.handle_draw_pre_render(tui, screen_size)?;
+            self.render_chat_widget_frame(tui, screen_size)?;
             tui.discard_pending_input_before_interactive_screen()?;
             self.startup_pending_protected_request = false;
         }

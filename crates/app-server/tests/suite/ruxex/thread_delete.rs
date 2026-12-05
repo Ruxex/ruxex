@@ -10,6 +10,12 @@ use ruxex_app_server_protocol::RequestId;
 use ruxex_app_server_protocol::ThreadDeleteParams;
 use ruxex_app_server_protocol::ThreadDeleteResponse;
 use ruxex_app_server_protocol::ThreadDeletedNotification;
+use ruxex_app_server_protocol::ThreadArchiveParams;
+use ruxex_app_server_protocol::ThreadArchiveResponse;
+use ruxex_app_server_protocol::ThreadArchivedNotification;
+use ruxex_app_server_protocol::ThreadUnarchiveParams;
+use ruxex_app_server_protocol::ThreadUnarchiveResponse;
+use ruxex_app_server_protocol::ThreadUnarchivedNotification;
 use ruxex_app_server_protocol::ThreadLoadedListParams;
 use ruxex_app_server_protocol::ThreadLoadedListResponse;
 use ruxex_app_server_protocol::ThreadResumeParams;
@@ -166,6 +172,76 @@ async fn thread_delete_deletes_spawned_descendants() -> Result<()> {
             .await?,
         Vec::<ThreadId>::new()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn thread_unarchive_restores_spawned_descendants_and_notifies_for_each() -> Result<()> {
+    let ruxex_home = TempDir::new()?;
+    let parent_id = create_delete_test_rollout(ruxex_home.path(), /*minute*/ 0, "parent")?;
+    let child_id = create_delete_test_rollout(ruxex_home.path(), /*minute*/ 1, "child")?;
+    let parent_thread_id = ThreadId::from_string(&parent_id)?;
+    let child_thread_id = ThreadId::from_string(&child_id)?;
+    let state_db = StateRuntime::init(SqliteConfig::new_for_testing(ruxex_home.path().abs())).await?;
+    state_db
+        .upsert_thread_spawn_edge(
+            parent_thread_id,
+            child_thread_id,
+            DirectionalThreadSpawnEdgeStatus::Closed,
+        )
+        .await?;
+
+    let mut app_server = TestAppServer::builder()
+        .with_ruxex_home(ruxex_home.path())
+        .without_auto_env()
+        .build_initialized()
+        .await?;
+    let archive_request = app_server
+        .send_thread_archive_request(ThreadArchiveParams {
+            thread_id: parent_id.clone(),
+        })
+        .await?;
+    let _: ThreadArchiveResponse = app_server.read_response(archive_request).await?;
+    for _ in 0..2 {
+        let _: ThreadArchivedNotification = timeout(
+            DEFAULT_READ_TIMEOUT,
+            app_server.read_notification("thread/archived"),
+        )
+        .await??;
+    }
+
+    let unarchive_request = app_server
+        .send_thread_unarchive_request(ThreadUnarchiveParams {
+            thread_id: parent_id.clone(),
+        })
+        .await?;
+    let response: ThreadUnarchiveResponse = app_server.read_response(unarchive_request).await?;
+    assert_eq!(response.thread.id, parent_id);
+    let mut restored_ids = Vec::new();
+    for _ in 0..2 {
+        let notification: ThreadUnarchivedNotification = timeout(
+            DEFAULT_READ_TIMEOUT,
+            app_server.read_notification("thread/unarchived"),
+        )
+        .await??;
+        restored_ids.push(notification.thread_id);
+    }
+    restored_ids.sort();
+    let mut expected_ids = vec![parent_id, child_id];
+    expected_ids.sort();
+    assert_eq!(restored_ids, expected_ids);
+    for thread_id in [parent_thread_id, child_thread_id] {
+        assert!(
+            find_thread_path_by_id_str(
+                ruxex_home.path(),
+                &thread_id.to_string(),
+                /*state_db_ctx*/ None,
+            )
+            .await?
+            .is_some(),
+            "expected restored rollout for {thread_id}"
+        );
+    }
     Ok(())
 }
 

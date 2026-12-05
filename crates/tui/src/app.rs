@@ -894,7 +894,7 @@ impl App {
 
     pub(super) fn show_shutdown_feedback(&mut self, tui: &mut tui::Tui) -> Result<()> {
         self.chat_widget.show_shutdown_in_progress();
-        let screen_size = tui.terminal.last_known_screen_size;
+        let screen_size = tui.prepare_draw_size()?;
         self.handle_draw_pre_render(tui, screen_size)?;
         self.chat_widget.pre_draw_tick();
         self.render_chat_widget_frame(tui, screen_size)?;
@@ -923,25 +923,31 @@ impl App {
             self.schedule_immediate_resize_reflow(tui);
             self.maybe_run_resize_reflow(tui, screen_size)?;
         }
-        self.with_chat_widget_frame(screen_size.width, |desired_height, chat_widget| {
-            let desired_height = if dashboard_visible {
-                screen_size.height
-            } else {
-                desired_height
-            };
-            let mut rendered_area = Rect::default();
-            tui.draw_with_resize_reflow(desired_height, screen_size, |frame| {
-                let area = frame.area();
-                rendered_area = area;
-                chat_widget.render(area, frame.buffer);
-                self.chat_widget.note_rendered_width(area.width);
-                if let Some((x, y)) = chat_widget.cursor_pos(area) {
-                    frame.set_cursor_style(chat_widget.cursor_style(area));
-                    frame.set_cursor_position((x, y));
-                }
-            })?;
-            Ok(rendered_area)
-        })
+        self.chat_widget.begin_steer_hint_draw();
+        let draw_result =
+            self.with_chat_widget_frame(screen_size.width, |desired_height, chat_widget| {
+                let desired_height = if dashboard_visible {
+                    screen_size.height
+                } else {
+                    desired_height
+                };
+                let mut rendered_area = Rect::default();
+                tui.draw_with_resize_reflow(desired_height, screen_size, |frame| {
+                    let area = frame.area();
+                    rendered_area = area;
+                    chat_widget.render(area, frame.buffer);
+                    if let Some((x, y)) = chat_widget.cursor_pos(area) {
+                        frame.set_cursor_style(chat_widget.cursor_style(area));
+                        frame.set_cursor_position((x, y));
+                    }
+                })?;
+                Ok::<Rect, color_eyre::eyre::Report>(rendered_area)
+            });
+        self.chat_widget.finish_steer_hint_draw();
+        let rendered_area = draw_result?;
+        self.chat_widget
+            .on_rendered_conversation_width(rendered_area.width);
+        Ok(rendered_area)
     }
 
     fn with_chat_widget_frame<T>(

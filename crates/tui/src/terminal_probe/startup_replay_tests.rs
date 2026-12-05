@@ -56,3 +56,11 @@ fn startup_replay_omits_terminal_color_replies_interleaved_with_bracketed_paste(
         response_after_paste
     );
 }
+
+#[test]
+fn startup_replay_omits_alternate_scroll_reports() {
+    assert_eq!(
+        startup_replay_input(b"typed\x1b[?1007;1$y\x1b[200~paste\x1b[?1007;2$y\x1b[201~suffix"),
+        b"typed\x1b[200~paste\x1b[201~suffix"
+    );
+}

@@ -334,14 +334,10 @@ fn content_item_text(item: &ContentItem) -> Option<&str> {
 }
 
 fn excerpt_around_match(text: &str, search_term: &Regex) -> Option<String> {
-    let normalized = normalize_preview_text(text);
-    let matched = search_term.find(normalized.as_str())?;
-    let match_start = matched.start();
-    let match_end = matched.end();
-    let excerpt_start =
-        char_start_before(normalized.as_str(), match_start, MATCH_CONTEXT_BEFORE_CHARS);
-    let excerpt_end = char_end_after(normalized.as_str(), match_end, MATCH_CONTEXT_AFTER_CHARS);
-    let excerpt = normalized[excerpt_start..excerpt_end].trim();
+    let matched = search_term.find(text)?;
+    let excerpt_start = char_start_before(text, matched.start(), MATCH_CONTEXT_BEFORE_CHARS);
+    let excerpt_end = char_end_after(text, matched.end(), MATCH_CONTEXT_AFTER_CHARS);
+    let excerpt = normalize_preview_text(&text[excerpt_start..excerpt_end]);
     if excerpt.is_empty() {
         return None;
     }
@@ -350,8 +346,8 @@ fn excerpt_around_match(text: &str, search_term: &Regex) -> Option<String> {
     if excerpt_start > 0 {
         snippet.push_str("... ");
     }
-    snippet.push_str(excerpt);
-    if excerpt_end < normalized.len() {
+    snippet.push_str(&excerpt);
+    if excerpt_end < text.len() {
         snippet.push_str(" ...");
     }
     Some(snippet)
@@ -376,4 +372,20 @@ fn char_end_after(text: &str, byte_index: usize, chars_after: usize) -> usize {
         .nth(chars_after)
         .map(|(offset, _)| byte_index.saturating_add(offset))
         .unwrap_or(text.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::case_insensitive_literal_regex;
+    use super::excerpt_around_match;
+
+    #[test]
+    fn compressed_search_snippet_finds_whitespace_containing_query() {
+        let query = "find  \"needle\"\nunder\tC:\\docs";
+        let regex = case_insensitive_literal_regex(query).expect("valid query regex");
+        assert_eq!(
+            excerpt_around_match(query, &regex).as_deref(),
+            Some("find \"needle\" under C:\\docs"),
+        );
+    }
 }

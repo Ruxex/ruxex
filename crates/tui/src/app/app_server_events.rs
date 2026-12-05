@@ -31,11 +31,12 @@ impl App {
                     || (thread_id != primary_thread_id
                         && !self.side_threads.contains_key(&thread_id))
             })
+            || !matches!(self.app_server_target, crate::AppServerTarget::Embedded)
         {
-            // Subagents can defer cached servers indefinitely, so only servers
-            // that actually report startup should keep their status running.
-            self.chat_widget
-                .set_mcp_startup_expected_servers(std::iter::empty());
+            // Shared app servers can have a different MCP configuration, and subagents can defer
+            // cached servers indefinitely. Wait only for servers that report startup in this
+            // event stream.
+            self.chat_widget.track_reported_mcp_startup_servers();
             return;
         }
 

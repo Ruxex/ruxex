@@ -810,6 +810,14 @@ pub(crate) enum AppEvent {
     /// Finish buffering initial resume replay after all replay events have been queued.
     EndInitialHistoryReplayBuffer,
 
+    /// Rebuild the live background-terminal list after replaying persisted history.
+    RestoreBackgroundTerminals(ThreadId),
+    BackgroundTerminalsRestored {
+        thread_id: ThreadId,
+        request_id: uuid::Uuid,
+        result: Result<Vec<ruxex_app_server_protocol::ThreadBackgroundTerminal>, String>,
+    },
+
     /// Replace the contiguous run of streaming `AgentMessageCell`s at the end of
     /// the transcript with a single `AgentMarkdownCell` that stores the raw
     /// markdown source and re-renders from it on resize.
@@ -823,11 +831,20 @@ pub(crate) enum AppEvent {
     /// `deferred_history_cell` lets callers add the final stream tail to the
     /// transcript without first writing its provisional render to scrollback.
     ConsolidateAgentMessage {
+        interrupted_item: Option<(String, String)>,
         source: String,
         cwd: PathBuf,
         inline_visualization_context: Option<InlineVisualizationContext>,
         scrollback_reflow: ConsolidationScrollbackReflow,
         deferred_history_cell: Option<Box<dyn HistoryCell>>,
+    },
+
+    /// Replace stream fragments committed around tool execution with their completed item text.
+    CorrectFlushedAgentMessage {
+        item: (String, String),
+        source: String,
+        cwd: PathBuf,
+        inline_visualization_context: Option<InlineVisualizationContext>,
     },
 
     /// Replace the contiguous run of streaming `ProposedPlanStreamCell`s at the

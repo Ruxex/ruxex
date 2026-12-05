@@ -4018,6 +4018,7 @@ impl Session {
                 &turn_context.initial_settings,
                 token_usage,
                 None,
+                /*input_item_count*/ 0,
             )
             .await;
         self.send_token_count_event(turn_context).await;
@@ -4078,6 +4079,7 @@ impl Session {
         settings: &ResolvedStepSettings,
         token_usage: Option<&TokenUsage>,
         amount: Option<f64>,
+        input_item_count: usize,
     ) -> RuxexResult<()> {
         if let Some(token_usage) = token_usage {
             let token_info = {
@@ -4086,6 +4088,7 @@ impl Session {
                     token_usage,
                     amount,
                     turn_context.model_context_window(),
+                    input_item_count,
                 );
                 if matches!(
                     turn_context.config.model_auto_compact_token_limit_scope,
@@ -4156,7 +4159,7 @@ impl Session {
                 info.model_context_window = Some(model_context_window);
             }
 
-            state.set_token_info(Some(info));
+            state.set_token_info_with_current_history(Some(info));
         }
         self.set_auto_compact_window_estimated_prefill_for_scope(
             turn_context,

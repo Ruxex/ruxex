@@ -5,6 +5,7 @@ use crate::ConfigLayerEntry;
 use crate::ConfigLayerSource;
 use crate::ConfigLayerStack;
 use crate::format_config_layer_source;
+use crate::strict_config::validate_toml_value;
 use ruxex_utils_absolute_path::AbsolutePathBufGuard;
 use serde::de::DeserializeOwned;
 use serde_path_to_error::Path as SerdePath;
@@ -143,13 +144,12 @@ fn config_error_from_typed_toml_for_source<T: DeserializeOwned>(
     source: ConfigDiagnosticSource<'_>,
     contents: &str,
 ) -> Option<ConfigError> {
-    let deserializer = match toml::de::Deserializer::parse(contents) {
-        Ok(deserializer) => deserializer,
+    let value = match toml::from_str::<toml::Value>(contents) {
+        Ok(value) => value,
         Err(err) => return Some(config_error_from_toml_for_source(source, contents, err)),
     };
 
-    let result: Result<T, _> = serde_path_to_error::deserialize(deserializer);
-    match result {
+    match validate_toml_value::<T>(value, /*ignored_paths*/ None) {
         Ok(_) => None,
         Err(err) => {
             let path_hint = err.path().clone();
@@ -307,6 +307,22 @@ pub fn format_config_error_with_source(error: &ConfigError) -> String {
     match std::fs::read_to_string(&error.path) {
         Ok(contents) => format_config_error(error, &contents),
         Err(_) => format_config_error(error, ""),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config_toml::ConfigToml;
+
+    #[test]
+    fn typed_diagnostic_after_unknown_setting_points_to_invalid_value() {
+        let contents = "ignored_setting = true\n[tui]\nvim_mode_default = \"invalid\"\n";
+        let error = config_error_from_typed_toml::<ConfigToml>("config.toml", contents)
+            .expect("invalid value should produce a diagnostic");
+
+        assert_eq!(error.range.start.line, 3);
+        assert!(error.message.contains("invalid type"), "{}", error.message);
     }
 }
 

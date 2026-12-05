@@ -118,6 +118,7 @@ async fn reasoning_status_replay_retains_last_usable_heading() {
     }
 }
 
+
 #[tokio::test]
 async fn reasoning_status_accepts_plain_lines_and_ignores_empty_sections() {
     let (mut chat, _rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;

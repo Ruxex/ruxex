@@ -106,6 +106,7 @@ impl App {
             }
         };
         session.thread_id = thread_id;
+        session.set_fork_parent(thread.forked_from_id.as_deref());
         session.thread_name = thread.name.clone();
         session.set_cwd_retargeting_implicit_runtime_workspace_root(thread.cwd.clone());
         session.permission_profile = permission_profile;

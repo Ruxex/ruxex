@@ -5,6 +5,42 @@ use crate::bottom_pane::BottomPaneView;
 use crate::clipboard_copy::CopyFormat;
 
 impl ChatWidget {
+    fn consume_suppressed_interrupt_repeat(&mut self, key: KeyEvent) -> bool {
+        let Some((code, modifiers)) = self.suppressed_interrupt_key else {
+            return false;
+        };
+        if key.code == code && key.modifiers == modifiers {
+            match key.kind {
+                KeyEventKind::Release => {
+                    self.suppressed_interrupt_key = None;
+                    return true;
+                }
+                KeyEventKind::Repeat => return true,
+                KeyEventKind::Press => self.suppressed_interrupt_key = None,
+            }
+        } else {
+            self.suppressed_interrupt_key = None;
+        }
+        false
+    }
+
+    fn ignore_late_interrupt(&mut self, key: KeyEvent) -> bool {
+        if self.turn_lifecycle.steer_hint != SteerHint::Acknowledged
+            || !self.bottom_pane.should_interrupt_running_task(key)
+        {
+            return false;
+        }
+        self.turn_lifecycle.steer_hint = SteerHint::Hidden;
+        if key.kind == KeyEventKind::Press {
+            self.suppressed_interrupt_key = Some((key.code, key.modifiers));
+        }
+        self.bottom_pane.show_footer_flash(
+            "Message received. Ignored one interrupt.".dim().into(),
+            Duration::from_secs(3),
+        );
+        true
+    }
+
     pub(crate) fn set_agents_navigation_enabled(&mut self, enabled: bool) {
         self.bottom_pane.set_agents_navigation_enabled(enabled);
     }
@@ -14,6 +50,9 @@ impl ChatWidget {
     }
 
     pub(crate) fn handle_key_event(&mut self, key_event: KeyEvent) {
+        if self.consume_suppressed_interrupt_repeat(key_event) {
+            return;
+        }
         if self.handle_question_key(key_event) {
             return;
         }
@@ -50,6 +89,9 @@ impl ChatWidget {
             && self.pending_image_submission.is_some()
         {
             if self.is_cancellable_work_active() {
+                if self.ignore_late_interrupt(key_event) {
+                    return;
+                }
                 self.requeue_image_submission();
                 self.input_queue.recovered_queue = true;
                 if self.submit_op(AppCommand::interrupt()) {
@@ -201,6 +243,9 @@ impl ChatWidget {
             }
             _ => {
                 let had_modal_or_popup = !self.bottom_pane.no_modal_or_popup_active();
+                if self.ignore_late_interrupt(key_event) {
+                    return;
+                }
                 let should_pause_active_goal =
                     self.bottom_pane.should_interrupt_running_task(key_event);
                 let input_result = self.bottom_pane.handle_key_event(key_event);

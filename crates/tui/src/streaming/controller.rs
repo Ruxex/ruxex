@@ -157,7 +157,6 @@ impl StreamCore {
         {
             let source = self.state.collector.committed_source();
             let committed_source = &source[range];
-            self.holdback_scanner.push_source_chunk(committed_source);
             self.render.append(
                 source,
                 committed_source,
@@ -166,6 +165,8 @@ impl StreamCore {
                 self.render_mode,
                 self.inline_visualization_context.as_ref(),
             );
+            self.holdback_scanner
+                .scan(source, self.render.stable_source_len);
             enqueued = self.sync_stable_queue();
         }
         let preview_changed = self.refresh_preview();
@@ -380,6 +381,9 @@ impl StreamCore {
             self.render_mode,
             self.inline_visualization_context.as_ref(),
         );
+        self.holdback_scanner.reset();
+        self.holdback_scanner
+            .scan(source, /*completed_source_len*/ 0);
         if let Some(start) = previous_tail_start.or(self.active_tail_source_start(self.render_mode))
         {
             let prefix_len = |width, mode| {
@@ -1954,7 +1958,7 @@ mod tests {
         let mut source = String::new();
         for chunk in chunks {
             source.push_str(chunk);
-            scanner.push_source_chunk(chunk);
+            scanner.scan(&source, /*completed_source_len*/ 0);
             assert_eq!(
                 scanner.state(),
                 table_holdback_state(&source),
@@ -1966,12 +1970,15 @@ mod tests {
     #[test]
     fn incremental_holdback_detects_header_delimiter_across_chunk_boundary() {
         let mut scanner = TableHoldbackScanner::new();
-        scanner.push_source_chunk("| A | B |\n");
+        scanner.scan("| A | B |\n", /*completed_source_len*/ 0);
         assert_eq!(
             scanner.state(),
             TableHoldbackState::PendingHeader { header_start: 0 }
         );
-        scanner.push_source_chunk("| --- | --- |\n");
+        scanner.scan(
+            "| A | B |\n| --- | --- |\n",
+            /*completed_source_len*/ 0,
+        );
         assert_eq!(
             scanner.state(),
             TableHoldbackState::Confirmed { table_start: 0 }

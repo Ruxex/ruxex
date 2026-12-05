@@ -82,6 +82,15 @@ impl ChatWidget {
 
     fn flush_answer_stream(&mut self, completed_message: Option<&str>) {
         let had_stream_controller = self.stream_controller.is_some();
+        let interrupted_item = if completed_message.is_none() {
+            self.transcript.active_streamed_agent_message.take()
+        } else {
+            self.transcript.active_streamed_agent_message = None;
+            None
+        };
+        if let Some(item) = &interrupted_item {
+            self.transcript.last_flushed_agent_message = Some(item.clone());
+        }
         if let Some(mut controller) = self.stream_controller.take() {
             let had_live_tail = controller.has_live_tail();
             self.clear_active_stream_tail();
@@ -128,6 +137,7 @@ impl ChatWidget {
                 });
                 self.note_stream_consolidation_queued();
                 self.app_event_tx.send(AppEvent::ConsolidateAgentMessage {
+                    interrupted_item,
                     source,
                     cwd: self.config.cwd.to_path_buf(),
                     inline_visualization_context,
@@ -197,6 +207,16 @@ impl ChatWidget {
 
     pub(super) fn on_agent_message_delta(&mut self, delta: String) {
         self.handle_streaming_delta(delta);
+    }
+
+    pub(super) fn on_agent_message_item_delta(
+        &mut self,
+        turn_id: String,
+        item_id: String,
+        delta: String,
+    ) {
+        self.transcript.active_streamed_agent_message = Some((turn_id, item_id));
+        self.on_agent_message_delta(delta);
     }
 
     pub(super) fn on_plan_delta(&mut self, delta: String) {
@@ -400,7 +420,13 @@ impl ChatWidget {
         if !from_replay && let Some(questions) = &item.questions {
             self.add_async_questions(&item.id, questions);
         }
-        self.transcript.last_completed_agent_message = Some((turn_id.to_string(), item.id.clone()));
+        let item_key = (turn_id.to_string(), item.id.clone());
+        let interrupted = self
+            .transcript
+            .last_flushed_agent_message
+            .as_ref()
+            .is_some_and(|flushed| flushed == &item_key);
+        self.transcript.last_completed_agent_message = Some(item_key.clone());
         let mut message = String::new();
         for content in &item.content {
             match content {
@@ -408,7 +434,30 @@ impl ChatWidget {
             }
         }
         let parsed = parse_assistant_markdown(&message, self.config.cwd.as_path());
-        if from_replay && self.stream_controller.is_none() && !parsed.visible_markdown.is_empty() {
+        if interrupted && !from_replay {
+            // Commit any resumed delta fragment first. The authoritative completed item then
+            // replaces all fragments at the first interruption point, preserving tool order.
+            self.flush_answer_stream(/*completed_message*/ None);
+            self.transcript.last_flushed_agent_message = None;
+            let context = self.thread_id.and_then(|thread_id| {
+                crate::inline_visualization::InlineVisualizationContext::from_config(
+                    &self.config,
+                    thread_id,
+                )
+            });
+            self.app_event_tx
+                .send(AppEvent::CorrectFlushedAgentMessage {
+                    item: item_key,
+                    source: parsed.visible_markdown.clone(),
+                    cwd: self.config.cwd.to_path_buf(),
+                    inline_visualization_context: context,
+                });
+            self.handle_stream_finished();
+            self.request_redraw();
+        } else if from_replay
+            && self.stream_controller.is_none()
+            && !parsed.visible_markdown.is_empty()
+        {
             self.prepare_assistant_message();
             self.mark_safety_buffering_agent_message_started();
             self.bottom_pane.hide_status_indicator();
@@ -434,6 +483,8 @@ impl ChatWidget {
             self.transcript
                 .record_agent_markdown(parsed.visible_markdown.clone(), message);
         }
+        self.transcript.active_streamed_agent_message = None;
+        self.transcript.last_flushed_agent_message = None;
         if !from_replay
             && let Some(cwd) = parsed.last_created_branch_cwd()
             && let Some(thread_id) = self.thread_id

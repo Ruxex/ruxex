@@ -435,13 +435,12 @@ pub(crate) async fn run_turn(
                 .await;
 
             // Construct the input that we will send to the model.
-            let sampling_request_input: Vec<ResponseItem> = async {
-                sess.clone_history()
-                    .await
-                    .for_prompt(&step_context.settings.model_info.input_modalities)
-            }
-            .instrument(trace_span!("run_turn.prepare_sampling_request_input"))
-            .await;
+            let sampling_history = async { sess.clone_history().await }
+                .instrument(trace_span!("run_turn.prepare_sampling_request_input"))
+                .await;
+            let input_item_count = sampling_history.raw_items().len();
+            let sampling_request_input =
+                sampling_history.for_prompt(&step_context.settings.model_info.input_modalities);
 
             let responses_metadata = sess
                 .responses_metadata(step_context.as_ref(), RuxexResponsesRequestKind::Turn)
@@ -454,6 +453,7 @@ pub(crate) async fn run_turn(
                 &mut client_session,
                 &responses_metadata,
                 sampling_request_input,
+                input_item_count,
                 cancellation_token.child_token(),
             )
             .await
@@ -1194,6 +1194,7 @@ async fn run_sampling_request(
     client_session: &mut ModelClientSession,
     responses_metadata: &RuxexResponsesMetadata,
     input: Vec<ResponseItem>,
+    input_item_count: usize,
     cancellation_token: CancellationToken,
 ) -> RuxexResult<(SamplingRequestResult, Vec<ResponseItem>)> {
     let turn_context = Arc::clone(&step_context.turn);
@@ -1242,6 +1243,7 @@ async fn run_sampling_request(
             responses_metadata,
             Arc::clone(&turn_diff_tracker),
             &prompt,
+            input_item_count,
             cancellation_token.child_token(),
         )
         .await
@@ -1818,6 +1820,7 @@ async fn try_run_sampling_request(
     responses_metadata: &RuxexResponsesMetadata,
     turn_diff_tracker: SharedTurnDiffTracker,
     prompt: &Prompt,
+    input_item_count: usize,
     cancellation_token: CancellationToken,
 ) -> RuxexResult<SamplingRequestResult> {
     let turn_context = Arc::clone(&step_context.turn);
@@ -2176,6 +2179,7 @@ async fn try_run_sampling_request(
                         &step_context.settings,
                         token_usage.as_ref(),
                         usage_metadata.as_ref().and_then(|metadata| metadata.amount),
+                        input_item_count,
                     )
                     .await
                 } else {

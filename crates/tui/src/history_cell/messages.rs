@@ -464,6 +464,7 @@ pub(crate) struct AgentMarkdownCell {
     inline_visualization_context: Option<crate::inline_visualization::InlineVisualizationContext>,
     rendered_lines: Option<MarkdownRenderCache>,
     spoken_artifacts: bool,
+    pub(crate) interrupted_item: Option<(String, String)>,
 }
 
 impl AgentMarkdownCell {
@@ -497,6 +498,7 @@ impl AgentMarkdownCell {
             inline_visualization_context,
             rendered_lines,
             spoken_artifacts: false,
+            interrupted_item: None,
         }
     }
 }

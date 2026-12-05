@@ -31,7 +31,7 @@ use tokio::sync::oneshot;
 use tokio::sync::watch;
 use tracing::error;
 
-type PendingInterruptQueue = Vec<ConnectionRequestId>;
+type PendingInterruptQueue = Vec<(String, ConnectionRequestId)>;
 
 pub(crate) struct PendingThreadResumeRequest {
     pub(crate) request_id: ConnectionRequestId,
@@ -118,6 +118,23 @@ pub(crate) struct ThreadState {
 }
 
 impl ThreadState {
+    pub(crate) fn take_pending_interrupts_for_turn(
+        &mut self,
+        turn_id: &str,
+    ) -> Vec<ConnectionRequestId> {
+        let mut pending = Vec::new();
+        self.pending_interrupts
+            .retain(|(pending_turn_id, request_id)| {
+                if pending_turn_id == turn_id {
+                    pending.push(request_id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        pending
+    }
+
     pub(crate) fn listener_matches(&self, conversation: &Arc<RuxexThread>) -> bool {
         self.listener_thread
             .as_ref()
@@ -218,6 +235,36 @@ impl ThreadState {
         let changed = self.last_thread_settings.as_ref() != Some(&thread_settings);
         self.last_thread_settings = Some(thread_settings);
         changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::outgoing_message::ConnectionRequestId;
+    use ruxex_app_server_protocol::RequestId;
+
+    #[test]
+    fn terminal_event_only_takes_interrupts_for_its_turn() {
+        let mut state = ThreadState::default();
+        let request = |id: &str| ConnectionRequestId {
+            connection_id: ConnectionId(1),
+            request_id: RequestId::String(id.to_string()),
+        };
+        state
+            .pending_interrupts
+            .push(("turn-1".to_string(), request("interrupt-1")));
+        state
+            .pending_interrupts
+            .push(("turn-2".to_string(), request("interrupt-2")));
+
+        let completed = state.take_pending_interrupts_for_turn("turn-1");
+
+        assert_eq!(completed, vec![request("interrupt-1")]);
+        assert_eq!(
+            state.pending_interrupts,
+            vec![("turn-2".to_string(), request("interrupt-2"))]
+        );
     }
 }
 

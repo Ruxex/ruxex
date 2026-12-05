@@ -78,21 +78,18 @@ pub(crate) async fn get_git_diff(
             runner,
             cwd,
             fsmonitor,
-            &["ls-files", "--others", "--exclude-standard"]
+            &["ls-files", "--others", "--exclude-standard", "-z"]
         ),
     );
-    let tracked_diff = tracked_diff_res?;
+    let mut diff = tracked_diff_res?.stdout;
     let untracked_output = untracked_output_res?;
 
-    let mut untracked_diff = String::new();
-    let null_device: &Path = Path::new("/dev/null");
-
-    let null_path = null_device.to_str().unwrap_or("/dev/null");
-    for file in untracked_output
-        .split('\n')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    let mut warnings = String::new();
+    for file in untracked_output.split_terminator('\0') {
+        // Git lists untracked nested repositories as directories.
+        if file.ends_with('/') {
+            continue;
+        }
         let args = [
             "diff",
             "--no-textconv",
@@ -102,15 +99,23 @@ pub(crate) async fn get_git_diff(
             "--color",
             "--no-index",
             "--",
-            null_path,
+            // Git recognizes /dev/null even on Windows. The workspace may be remote.
+            "/dev/null",
             file,
         ];
-        let diff =
+        let output =
             run_git_capture_diff(runner, cwd, fsmonitor, &diff_config_overrides, &args).await?;
-        untracked_diff.push_str(&diff);
+        // An input can disappear between ls-files and diff. Keep the other patches visible.
+        if output.exit_code == 1 && output.stdout.is_empty() && !output.stderr.is_empty() {
+            warnings.push_str(&format!(
+                "Warning: incomplete diff. Could not compare {file:?}.\n"
+            ));
+        }
+        diff.push_str(&output.stdout);
     }
 
-    Ok((true, format!("{tracked_diff}{untracked_diff}")))
+    diff.insert_str(0, &warnings);
+    Ok((true, diff))
 }
 
 /// Helper that executes `git` with the given `args` and returns `stdout` as a
@@ -132,18 +137,17 @@ async fn run_git_capture_stdout(
     }
 }
 
-/// Like [`run_git_capture_stdout`] but treats exit status 1 as success and
-/// returns stdout. Git returns 1 for diffs when differences are present.
+/// Git returns 1 for differences, but also for unreadable `--no-index` inputs.
 async fn run_git_capture_diff(
     runner: &dyn WorkspaceCommandExecutor,
     cwd: &Path,
     fsmonitor: FsmonitorOverride,
     config_overrides: &[(String, String)],
     args: &[&str],
-) -> Result<String, String> {
+) -> Result<WorkspaceCommandOutput, String> {
     let output = run_git_command(runner, cwd, fsmonitor, config_overrides, args).await?;
     if output.success() || output.exit_code == 1 {
-        Ok(output.stdout)
+        Ok(output)
     } else {
         Err(format!(
             "git {:?} failed with status {}",
@@ -288,6 +292,26 @@ mod tests {
     #[tokio::test]
     async fn get_git_diff_disables_helpers_for_tracked_and_untracked_diffs() {
         let cwd = PathBuf::from("/workspace");
+        let mut missing = response(
+            git_command(
+                FsmonitorOverride::Disabled,
+                &[
+                    "diff",
+                    "--no-textconv",
+                    "--no-ext-diff",
+                    "--submodule=short",
+                    "--ignore-submodules=dirty",
+                    "--color",
+                    "--no-index",
+                    "--",
+                    "/dev/null",
+                    "gone.txt",
+                ],
+            ),
+            /*exit_code*/ 1,
+            "",
+        );
+        missing.output.stderr = "error: Could not access 'gone.txt'\n".to_string();
         let runner = FakeRunner::new(vec![
             response(
                 git_command(
@@ -347,11 +371,12 @@ mod tests {
             response(
                 git_command(
                     FsmonitorOverride::Disabled,
-                    &["ls-files", "--others", "--exclude-standard"],
+                    &["ls-files", "--others", "--exclude-standard", "-z"],
                 ),
                 /*exit_code*/ 0,
-                "new.txt\n",
+                "gone.txt\0nested-repo/\0new\nname.txt\0",
             ),
+            missing,
             response(
                 git_command(
                     FsmonitorOverride::Disabled,
@@ -364,8 +389,8 @@ mod tests {
                         "--color",
                         "--no-index",
                         "--",
-                        null_device(),
-                        "new.txt",
+                        "/dev/null",
+                        "new\nname.txt",
                     ],
                 ),
                 /*exit_code*/ 1,
@@ -375,11 +400,18 @@ mod tests {
 
         let result = get_git_diff(&runner, &cwd).await;
 
-        assert_eq!(result, Ok((true, "tracked\nuntracked\n".to_string())));
+        assert_eq!(
+            result,
+            Ok((
+                true,
+                "Warning: incomplete diff. Could not compare \"gone.txt\".\ntracked\nuntracked\n"
+                    .to_string()
+            ))
+        );
         let commands = runner.commands();
         assert_command_metadata(&commands, &cwd);
         assert_eq!(commands[4].env, filter_override_env("filter.evil"));
-        assert_eq!(commands[6].env, filter_override_env("filter.evil"));
+        assert_eq!(commands[7].env, filter_override_env("filter.evil"));
     }
 
     #[tokio::test]
@@ -436,10 +468,10 @@ mod tests {
             response(
                 git_command(
                     FsmonitorOverride::BuiltIn,
-                    &["ls-files", "--others", "--exclude-standard"],
+                    &["ls-files", "--others", "--exclude-standard", "-z"],
                 ),
                 /*exit_code*/ 0,
-                "new.txt\n",
+                "new.txt\0",
             ),
             response(
                 git_command(
@@ -517,7 +549,7 @@ mod tests {
             response(
                 git_command(
                     FsmonitorOverride::Disabled,
-                    &["ls-files", "--others", "--exclude-standard"],
+                    &["ls-files", "--others", "--exclude-standard", "-z"],
                 ),
                 /*exit_code*/ 0,
                 "",
@@ -579,7 +611,7 @@ mod tests {
             response(
                 git_command(
                     FsmonitorOverride::Disabled,
-                    &["ls-files", "--others", "--exclude-standard"],
+                    &["ls-files", "--others", "--exclude-standard", "-z"],
                 ),
                 /*exit_code*/ 0,
                 "",

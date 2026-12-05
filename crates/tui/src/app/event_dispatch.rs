@@ -489,11 +489,12 @@ impl App {
                 let selection: Result<(String, Vec<Turn>)> = async {
                     let channel = self.thread_event_channels.get(&thread_id)
                         .ok_or_else(|| color_eyre::eyre::eyre!("the selected thread is no longer available"))?;
-                    let (start_item, loaded_tail, latest_turn_id) = {
+                    let (start_item, loaded, loaded_tail, latest_turn_id) = {
                         let store = channel.store.lock().await;
                         (
                             store.turns.iter().find_map(|turn| turn.items.first()
                                 .map(|item| (turn.id.clone(), item.id().to_string()))),
+                            crate::app_backtrack::loaded_prompt_boundaries(&store.turns),
                             store.turns.last().map(|turn| turn.id.clone()),
                             store.latest_turn_id.clone(),
                         )
@@ -513,34 +514,12 @@ impl App {
                     if thread.turns.last().map(|turn| &turn.id) != latest_turn_id.as_ref() {
                         color_eyre::eyre::bail!("thread history changed; reload the session before editing this prompt");
                     }
-                    // With no retained visible items, the next prompt follows the metadata-only tail.
-                    let start_item = start_item.or_else(|| loaded_tail.as_ref().and_then(|tail| {
-                        thread.turns.iter().position(|turn| &turn.id == tail).and_then(|index| {
-                            thread.turns[index + 1..].iter().find_map(|turn| turn.items.first()
-                                .map(|item| (turn.id.clone(), item.id().to_string())))
-                        })
-                    }));
-                    let before_turn_id = crate::app_backtrack::backtrack_revert_before_turn_id(
-                        &thread.turns,
-                        start_item.as_ref(),
+                    let before_turn_id = crate::app_backtrack::backtrack_revert_before_turn_id_with_boundaries(
+                        &mut thread.turns,
+                        &loaded,
                         nth_user_message,
                         &mut prompt,
                     )?;
-                    // Keep the store aligned with the displayed prefix, including retained live turns.
-                    let cut = thread.turns.iter().position(|turn| turn.id == before_turn_id)
-                        .ok_or_else(|| color_eyre::eyre::eyre!("selected turn disappeared"))?;
-                    thread.turns.truncate(cut);
-                    if let Some((turn_id, item_id)) = &start_item {
-                        for turn in &mut thread.turns {
-                            if &turn.id == turn_id {
-                                if let Some(index) = turn.items.iter().position(|item| item.id() == item_id) {
-                                    turn.items.drain(..index);
-                                }
-                                break;
-                            }
-                            turn.items.clear();
-                        }
-                    }
                     Ok((before_turn_id, thread.turns))
                 }.await;
                 let (before_turn_id, retained_turns) = match selection {
@@ -659,7 +638,77 @@ impl App {
                     .is_some_and(|thread_id| app_server.has_older_history(thread_id));
                 self.finish_initial_history_replay_buffer(tui);
             }
+            AppEvent::RestoreBackgroundTerminals(thread_id) => {
+                if self.chat_widget.thread_id() != Some(thread_id) {
+                    return Ok(AppRunControl::Continue);
+                }
+                let restore_id = self.chat_widget.begin_background_terminal_restore();
+                let request_handle = app_server.request_handle();
+                let mut next_request_id = Some(app_server.next_request_id());
+                let app_event_tx = self.app_event_tx.clone();
+                tokio::spawn(async move {
+                    let mut terminals = Vec::new();
+                    let mut cursor = None;
+                    let result = loop {
+                        let request_id = next_request_id.take().unwrap_or_else(|| {
+                            ruxex_app_server_protocol::RequestId::String(
+                                uuid::Uuid::new_v4().to_string(),
+                            )
+                        });
+                        let page = request_handle
+                            .request_typed::<ruxex_app_server_protocol::ThreadBackgroundTerminalsListResponse>(
+                                ruxex_app_server_protocol::ClientRequest::ThreadBackgroundTerminalsList {
+                                    request_id,
+                                    params: ruxex_app_server_protocol::ThreadBackgroundTerminalsListParams {
+                                        thread_id: thread_id.to_string(),
+                                        cursor,
+                                        limit: None,
+                                    },
+                                },
+                            )
+                            .await;
+                        match page {
+                            Ok(page) => {
+                                terminals.extend(page.data);
+                                cursor = page.next_cursor;
+                                if cursor.is_none() {
+                                    break Ok(terminals);
+                                }
+                            }
+                            Err(error) => break Err(error.to_string()),
+                        }
+                    };
+                    app_event_tx.send(AppEvent::BackgroundTerminalsRestored {
+                        thread_id,
+                        request_id: restore_id,
+                        result,
+                    });
+                });
+            }
+            AppEvent::BackgroundTerminalsRestored {
+                thread_id,
+                request_id,
+                result,
+            } => {
+                if self.chat_widget.thread_id() == Some(thread_id) {
+                    match result {
+                        Ok(terminals) => self
+                            .chat_widget
+                            .restore_background_terminals(request_id, terminals),
+                        Err(error) => {
+                            self.chat_widget
+                                .cancel_background_terminal_restore(request_id);
+                            tracing::warn!(
+                                %thread_id,
+                                %error,
+                                "failed to restore live background terminals"
+                            );
+                        }
+                    }
+                }
+            }
             AppEvent::ConsolidateAgentMessage {
+                interrupted_item,
                 source,
                 cwd,
                 inline_visualization_context,
@@ -668,6 +717,7 @@ impl App {
             } => {
                 self.handle_consolidate_agent_message(
                     tui,
+                    interrupted_item,
                     source,
                     cwd,
                     inline_visualization_context,
@@ -676,6 +726,20 @@ impl App {
                 )?;
                 self.chat_widget.note_stream_consolidation_completed();
                 self.insert_pending_usage_output_after_stream_shutdown(tui);
+            }
+            AppEvent::CorrectFlushedAgentMessage {
+                item,
+                source,
+                cwd,
+                inline_visualization_context,
+            } => {
+                self.correct_flushed_agent_message(
+                    tui,
+                    item,
+                    source,
+                    cwd,
+                    inline_visualization_context,
+                )?;
             }
             AppEvent::ConsolidateProposedPlan(source) => {
                 let end = self.transcript_cells.len();
@@ -824,7 +888,7 @@ impl App {
                 }
                 let is_user_turn = matches!(&op, AppCommand::UserTurn { .. });
                 if is_user_turn {
-                    let screen_size = tui.terminal.last_known_screen_size;
+                    let screen_size = tui.prepare_draw_size()?;
                     self.handle_draw_pre_render(tui, screen_size)?;
                     if self.transcript_reflow.has_pending_reflow() {
                         self.transcript_reflow.schedule_immediate();

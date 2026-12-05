@@ -394,6 +394,7 @@ mod usage_history;
 use self::transcript::TranscriptState;
 mod turn_lifecycle;
 mod turn_runtime;
+use self::turn_lifecycle::SteerHint;
 use self::turn_lifecycle::TurnLifecycleState;
 mod user_messages;
 mod working_directory;
@@ -557,9 +558,11 @@ pub(crate) struct ChatWidget {
     last_unified_wait: Option<UnifiedExecWaitState>,
     unified_exec_wait_streak: Option<UnifiedExecWaitStreak>,
     turn_lifecycle: TurnLifecycleState,
+    suppressed_interrupt_key: Option<(KeyCode, KeyModifiers)>,
     safety_buffering: SafetyBufferingState,
     task_complete_pending: bool,
     unified_exec_processes: Vec<UnifiedExecProcessSummary>,
+    pending_terminal_restore: Option<(uuid::Uuid, HashSet<String>)>,
     /// Tracks per-server MCP startup state while startup is in progress.
     ///
     /// The map is `Some(_)` from the first startup status update until the
@@ -1117,7 +1120,7 @@ impl ChatWidget {
         items: &[UserInput],
         client_id: Option<&str>,
         from_replay: bool,
-        _turn_id: &str,
+        turn_id: &str,
     ) {
         let display = Self::user_message_display_from_inputs(items);
         if from_replay {
@@ -1154,6 +1157,11 @@ impl ChatWidget {
             })
         {
             if let Some(pending) = self.input_queue.pending_steers.pop_front() {
+                self.turn_lifecycle.acknowledge_last_visible_steer(
+                    turn_id,
+                    self.input_queue.pending_steers.is_empty(),
+                    self.review.is_review_mode,
+                );
                 self.refresh_pending_input_preview();
                 let pending_display =
                     user_message_display_for_history(pending.user_message, &pending.history_record);
@@ -1278,8 +1286,7 @@ impl ChatWidget {
 
     fn clean_background_terminals(&mut self) {
         self.submit_op(AppCommand::clean_background_terminals());
-        self.unified_exec_processes.clear();
-        self.sync_unified_exec_footer();
+        self.clear_background_terminals();
         self.add_info_message(
             "Stopping all background terminals.".to_string(),
             /*hint*/ None,
@@ -1482,6 +1489,25 @@ impl ChatWidget {
     pub(crate) fn on_terminal_resize(&mut self, width: u16) {
         let had_rendered_width = self.last_rendered_width.get().is_some();
         self.last_rendered_width.set(Some(width));
+        self.update_live_stream_widths();
+        if !had_rendered_width {
+            self.request_redraw();
+        }
+    }
+
+    /// Update live stream wrapping for the width actually allocated to the conversation.
+    ///
+    /// Side panels and inline layouts can make this narrower than the terminal. The terminal
+    /// resize handler runs before layout, so the rendered area is the authoritative width.
+    pub(crate) fn on_rendered_conversation_width(&mut self, width: u16) {
+        if self.last_rendered_width.get() == Some(width) {
+            return;
+        }
+        self.last_rendered_width.set(Some(width));
+        self.update_live_stream_widths();
+    }
+
+    fn update_live_stream_widths(&mut self) {
         let stream_width = self.current_stream_width(/*reserved_cols*/ 2);
         let plan_stream_width = self.current_stream_width(/*reserved_cols*/ 4);
         if let Some(controller) = self.stream_controller.as_mut() {
@@ -1491,9 +1517,6 @@ impl ChatWidget {
             controller.set_width(plan_stream_width);
         }
         self.sync_active_stream_tail();
-        if !had_rendered_width {
-            self.request_redraw();
-        }
     }
 
     /// Whether an agent message stream is active (not a plan stream).

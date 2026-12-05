@@ -201,6 +201,12 @@ impl SessionState {
         self.history.set_token_info(info);
     }
 
+    pub(crate) fn set_token_info_with_current_history(&mut self, info: Option<TokenUsageInfo>) {
+        let covered_item_count = self.history.raw_items().len();
+        self.history
+            .set_token_info_with_boundary(info, covered_item_count);
+    }
+
     pub(crate) fn record_token_usage(
         &mut self,
         thread_id: ThreadId,
@@ -294,9 +300,10 @@ impl SessionState {
         usage: &TokenUsage,
         amount: Option<f64>,
         model_context_window: Option<i64>,
+        input_item_count: usize,
     ) {
         self.history
-            .update_token_info(usage, amount, model_context_window);
+            .update_token_info(usage, amount, model_context_window, input_item_count);
     }
 
     pub(crate) fn ensure_auto_compact_window_server_prefill_from_usage(

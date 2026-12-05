@@ -88,7 +88,11 @@ impl ChatWidget {
                 self.handle_item_completed_notification(notification, replay_kind);
             }
             ServerNotification::AgentMessageDelta(notification) => {
-                self.on_agent_message_delta(notification.delta);
+                self.on_agent_message_item_delta(
+                    notification.turn_id,
+                    notification.item_id,
+                    notification.delta,
+                );
             }
             ServerNotification::PlanDelta(notification) => {
                 self.on_plan_delta(notification.delta);
@@ -385,7 +389,9 @@ impl ChatWidget {
                 };
                 self.on_context_compaction_started(id, elapsed);
             }
-            item @ ThreadItem::CommandExecution { .. } => self.on_command_execution_started(item),
+            item @ ThreadItem::CommandExecution { .. } => {
+                self.on_command_execution_started(item, replay_kind.is_some())
+            }
             ThreadItem::FileChange { id: _, changes, .. } => {
                 self.on_patch_apply_begin(file_update_changes_to_display(changes));
             }

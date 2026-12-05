@@ -2,6 +2,7 @@
 //! Source distrust is never upgraded; ownership is bound before exposing the new thread.
 //! Failed startup retains the checkout and reports manual recovery until ownership is bound.
 use super::*;
+use std::io::Write;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
@@ -71,10 +72,7 @@ impl StartupRecovery {
     fn report(&self) {
         if !self.finished.swap(true, Ordering::Relaxed) {
             restore_terminal_before_fatal_exit();
-            #[allow(clippy::print_stderr)]
-            {
-                eprintln!("{}", self.message());
-            }
+            let _ = writeln!(std::io::stderr().lock(), "{}", self.message());
         }
     }
 }

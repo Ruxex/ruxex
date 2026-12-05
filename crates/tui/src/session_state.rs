@@ -54,6 +54,16 @@ pub(crate) struct ThreadSessionState {
 }
 
 impl ThreadSessionState {
+    pub(crate) fn set_fork_parent(&mut self, parent: Option<&str>) {
+        let parent = parent.and_then(|id| ThreadId::from_string(id).ok());
+        // A cached title belongs to the previous parent and must not survive a
+        // reconstructed session for another thread.
+        if self.forked_from_id != parent {
+            self.fork_parent_title = None;
+        }
+        self.forked_from_id = parent;
+    }
+
     pub(crate) fn set_cwd_retargeting_implicit_runtime_workspace_root(
         &mut self,
         cwd: AbsolutePathBuf,

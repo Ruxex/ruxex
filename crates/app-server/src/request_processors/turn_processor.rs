@@ -1197,7 +1197,9 @@ impl TurnRequestProcessor {
                 {
                     return Err(invalid_request("no active turn to interrupt"));
                 }
-                thread_state.pending_interrupts.push(request_id.clone());
+                thread_state
+                    .pending_interrupts
+                    .push((turn_id.clone(), request_id.clone()));
             }
 
             self.outgoing
@@ -1219,7 +1221,7 @@ impl TurnRequestProcessor {
                     let mut thread_state = thread_state.lock().await;
                     thread_state
                         .pending_interrupts
-                        .retain(|pending_request_id| pending_request_id != request_id);
+                        .retain(|(_, pending_request_id)| pending_request_id != request_id);
                 }
                 let interrupt_target = if is_startup_interrupt {
                     "startup"

@@ -1,5 +1,5 @@
 use super::LocalThreadStore;
-use super::helpers::owned_rollout_paths;
+use super::helpers::owned_rollout_paths_from_index;
 use super::helpers::restore_rollout_moves;
 use super::helpers::rollout_path_is_archived;
 use super::helpers::scoped_rollout_path;
@@ -10,31 +10,95 @@ use crate::ReadThreadParams;
 use crate::StoredThread;
 use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
+use ruxex_protocol::ThreadId;
+use ruxex_rollout::RolloutReferenceIndex;
 use ruxex_rollout::rollout_date_parts;
+use tracing::warn;
 
 use super::thread_rollout_resolver;
 use super::thread_rollout_resolver::RolloutLocation;
 
-pub(super) async fn unarchive_thread(
+pub(super) async fn unarchive_threads(
     store: &LocalThreadStore,
     params: ArchiveThreadParams,
-) -> ThreadStoreResult<StoredThread> {
-    let thread_id = params.thread_id;
-    let _lifecycle_guard = store.live_writer_locks.lock_lifecycle(thread_id).await;
-    // Archive, delete, and revert use the same cross-process lock while moving or selecting
-    // rollout files. Unarchive must participate before it moves those files back.
-    let _writer_lock = store.acquire_writer_lock(thread_id)?;
+) -> ThreadStoreResult<(StoredThread, Vec<ThreadId>)> {
+    unarchive_threads_with_descendants(store, params, Vec::new()).await
+}
+
+pub(super) async fn unarchive_threads_with_descendants(
+    store: &LocalThreadStore,
+    params: ArchiveThreadParams,
+    descendant_thread_ids: Vec<ThreadId>,
+) -> ThreadStoreResult<(StoredThread, Vec<ThreadId>)> {
+    let root_id = params.thread_id;
+    let requested_ids: Vec<_> = std::iter::once(root_id)
+        .chain(descendant_thread_ids)
+        .collect();
+    let mut lock_ids = requested_ids.clone();
+    lock_ids.sort_unstable_by_key(ToString::to_string);
+    lock_ids.dedup();
+    let mut _lifecycle_guards = Vec::with_capacity(lock_ids.len());
+    for thread_id in &lock_ids {
+        _lifecycle_guards.push(store.live_writer_locks.lock_lifecycle(*thread_id).await);
+    }
+    let mut thread_ids = Vec::new();
+    let mut _writer_guards = Vec::new();
+    for (index, thread_id) in requested_ids.into_iter().enumerate() {
+        match store.acquire_writer_lock(thread_id) {
+            Ok(guard) => {
+                _writer_guards.push(guard);
+                thread_ids.push(thread_id);
+            }
+            Err(err) if index == 0 => return Err(err),
+            Err(err) => warn!("failed to unarchive spawned descendant thread {thread_id}: {err}"),
+        }
+    }
+    let reference_index = RolloutReferenceIndex::scan(store.config.ruxex_home.as_path())
+        .await
+        .map_err(|err| ThreadStoreError::Internal {
+            message: format!("failed to scan thread rollout files: {err}"),
+        })?;
+    unarchive_thread_with_index(store, root_id, &reference_index)
+        .await?
+        .ok_or_else(|| ThreadStoreError::InvalidRequest {
+            message: format!("no archived rollout found for thread id {root_id}"),
+        })?;
+    let root = super::read_thread::read_thread(
+        store,
+        ReadThreadParams {
+            thread_id: root_id,
+            include_archived: false,
+            include_history: false,
+        },
+    )
+    .await?;
+    let mut restored = vec![root_id];
+    for thread_id in thread_ids.into_iter().skip(1) {
+        match unarchive_thread_with_index(store, thread_id, &reference_index).await {
+            Ok(Some(thread_id)) => restored.push(thread_id),
+            Ok(None) => {}
+            Err(err) => warn!("failed to unarchive spawned descendant thread {thread_id}: {err}"),
+        }
+    }
+    Ok((root, restored))
+}
+
+async fn unarchive_thread_with_index(
+    store: &LocalThreadStore,
+    thread_id: ThreadId,
+    reference_index: &RolloutReferenceIndex,
+) -> ThreadStoreResult<Option<ThreadId>> {
     let state_db_ctx = store.state_db().await;
-    let selected_archived_path =
+    let Some(selected_archived_path) =
         thread_rollout_resolver::resolve_current_including_archived(store, thread_id)
             .await?
             .filter(|resolved| resolved.location == RolloutLocation::Archived)
             .map(|resolved| resolved.path)
-            .ok_or_else(|| ThreadStoreError::InvalidRequest {
-                message: format!("no archived rollout found for thread id {thread_id}"),
-            })?;
+    else {
+        return Ok(None);
+    };
 
-    let mut rollout_paths = owned_rollout_paths(store, thread_id).await?;
+    let mut rollout_paths = owned_rollout_paths_from_index(reference_index, thread_id);
     if !rollout_paths.contains(&selected_archived_path) {
         rollout_paths.push(selected_archived_path.clone());
     }
@@ -131,15 +195,7 @@ pub(super) async fn unarchive_thread(
         });
     }
 
-    super::read_thread::read_thread(
-        store,
-        ReadThreadParams {
-            thread_id,
-            include_archived: false,
-            include_history: false,
-        },
-    )
-    .await
+    Ok(Some(thread_id))
 }
 
 #[cfg(test)]
@@ -157,6 +213,7 @@ mod tests {
     use crate::local::LocalThreadStore;
     use crate::local::test_support::test_config;
     use crate::local::test_support::write_archived_session_file;
+    use crate::local::test_support::write_session_file;
 
     #[tokio::test]
     async fn unarchive_thread_restores_rollout_and_returns_updated_thread() {
@@ -185,6 +242,65 @@ mod tests {
         assert_eq!(
             thread.first_user_message.as_deref(),
             Some("Archived user message")
+        );
+    }
+
+    #[tokio::test]
+    async fn unarchive_threads_restores_archived_descendants_and_skips_active_threads() {
+        let home = TempDir::new().expect("temp dir");
+        let store = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
+        let parent_id =
+            ThreadId::from_string(&Uuid::from_u128(220).to_string()).expect("valid parent id");
+        let child_id =
+            ThreadId::from_string(&Uuid::from_u128(221).to_string()).expect("valid child id");
+        let active_id =
+            ThreadId::from_string(&Uuid::from_u128(222).to_string()).expect("valid active id");
+        let busy_id =
+            ThreadId::from_string(&Uuid::from_u128(223).to_string()).expect("valid busy id");
+        let parent_archived =
+            write_archived_session_file(home.path(), "2025-01-03T13-00-00", Uuid::from_u128(220))
+                .expect("parent archived rollout");
+        let child_archived =
+            write_archived_session_file(home.path(), "2025-01-03T14-00-00", Uuid::from_u128(221))
+                .expect("child archived rollout");
+        let active_path =
+            write_session_file(home.path(), "2025-01-03T15-00-00", Uuid::from_u128(222))
+                .expect("active rollout");
+        let busy_archived =
+            write_archived_session_file(home.path(), "2025-01-03T16-00-00", Uuid::from_u128(223))
+                .expect("busy descendant archived rollout");
+        let other_store = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
+        let _busy_writer = other_store
+            .acquire_writer_lock(busy_id)
+            .expect("hold descendant writer lock");
+
+        let (parent, restored_ids) = store
+            .unarchive_threads(
+                ArchiveThreadParams {
+                    thread_id: parent_id,
+                },
+                vec![active_id, child_id, busy_id],
+            )
+            .await
+            .expect("unarchive parent and descendants");
+
+        assert_eq!(parent.thread_id, parent_id);
+        assert_eq!(restored_ids, vec![parent_id, child_id]);
+        assert!(!parent_archived.exists());
+        assert!(!child_archived.exists());
+        assert!(active_path.is_file());
+        assert!(busy_archived.is_file());
+        assert!(
+            home.path()
+                .join("sessions/2025/01/03")
+                .join(parent_archived.file_name().unwrap())
+                .is_file()
+        );
+        assert!(
+            home.path()
+                .join("sessions/2025/01/03")
+                .join(child_archived.file_name().unwrap())
+                .is_file()
         );
     }
 

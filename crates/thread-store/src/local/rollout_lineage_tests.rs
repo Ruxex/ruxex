@@ -135,6 +135,43 @@ async fn resolves_archived_ancestors() {
 }
 
 #[tokio::test]
+async fn falls_back_to_archived_copy_when_active_ancestor_is_too_short() {
+    let home = TempDir::new().expect("temp dir");
+    let store = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
+    let root = ThreadId::default();
+    let child = ThreadId::default();
+    let active_path = write_rollout(
+        home.path(),
+        root,
+        /*history_base*/ None,
+        /*next_ordinal*/ 4,
+    );
+    let end = history_position(
+        active_path.as_path(),
+        root,
+        /*end_ordinal_exclusive*/ 4,
+    );
+    let archived_path = home
+        .path()
+        .join("archived_sessions")
+        .join(active_path.file_name().expect("rollout filename"));
+    fs::create_dir_all(archived_path.parent().expect("archive parent"))
+        .expect("create archive directory");
+    fs::copy(&active_path, &archived_path).expect("copy healthy ancestor");
+    let contents = fs::read_to_string(&active_path).expect("read active ancestor");
+    let header = contents.lines().next().expect("rollout metadata header");
+    fs::write(&active_path, format!("{header}\n")).expect("truncate active ancestor");
+    write_rollout(home.path(), child, Some(end), /*next_ordinal*/ 2);
+
+    let lineage = store
+        .resolve_rollout_lineage(child)
+        .await
+        .expect("resolve lineage from archived copy");
+
+    assert_eq!(lineage.segments[0].rollout_path, archived_path);
+}
+
+#[tokio::test]
 async fn resolves_lineage_at_explicit_history_position() {
     let home = TempDir::new().expect("temp dir");
     let store = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);

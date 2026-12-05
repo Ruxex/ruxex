@@ -25,7 +25,7 @@ pub(super) struct StreamingRender {
     pub(super) pending_math_start: Option<usize>,
     pub(super) mermaid_start: Option<usize>,
     /// Source prefix containing only completed top-level markdown blocks.
-    stable_source_len: usize,
+    pub(super) stable_source_len: usize,
     /// Rendered-line boundary corresponding to `stable_source_len`.
     stable_rendered_len: usize,
     /// Reference-style link definitions can affect any earlier or later markdown block.

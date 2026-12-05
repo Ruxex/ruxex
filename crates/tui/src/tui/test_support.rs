@@ -23,6 +23,7 @@ pub(crate) fn make_test_tui() -> io::Result<Tui> {
     Ok(Tui::new(
         terminal,
         /*enhanced_keys_supported*/ false,
+        /*initial_alternate_scroll_enabled*/ false,
         stderr_guard,
         None,
     ))

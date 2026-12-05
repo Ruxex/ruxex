@@ -179,7 +179,9 @@ impl App {
 
         fn render_startup_frame(app: &mut App, tui: &mut tui::Tui) -> Result<()> {
             app.chat_widget.pre_draw_tick();
-            app.render_chat_widget_frame(tui, tui.terminal.last_known_screen_size)?;
+            let screen_size = tui.prepare_draw_size()?;
+            app.handle_draw_pre_render(tui, screen_size)?;
+            app.render_chat_widget_frame(tui, screen_size)?;
             if app.chat_widget.has_active_view() && app.startup_protected_input_boundary {
                 tui.discard_pending_input_before_interactive_screen()?;
                 app.startup_pending_protected_request = false;

@@ -152,6 +152,7 @@ struct ModelClientState {
     include_attestation: bool,
     attestation_provider: Option<Arc<dyn AttestationProvider>>,
     disable_websockets: AtomicBool,
+    recover_websockets_on_next_session: AtomicBool,
     cached_websocket_session: StdMutex<WebsocketSession>,
 }
 
@@ -431,6 +432,7 @@ impl ModelClient {
                 include_attestation,
                 attestation_provider,
                 disable_websockets: AtomicBool::new(false),
+                recover_websockets_on_next_session: AtomicBool::new(false),
                 cached_websocket_session: StdMutex::new(WebsocketSession::default()),
             }),
             prompt_cache_key_override: None,
@@ -486,6 +488,10 @@ impl ModelClient {
     /// This constructor does not perform network I/O itself; the session opens a websocket lazily
     /// when the first stream request is issued.
     pub fn new_session(&self) -> ModelClientSession {
+        recover_websocket_fallback_for_new_session(
+            &self.state.disable_websockets,
+            &self.state.recover_websockets_on_next_session,
+        );
         let auth_owner_generation = None;
         let mut websocket_session = self.take_cached_websocket_session();
         if websocket_session.auth_owner_generation != auth_owner_generation {
@@ -537,6 +543,12 @@ impl ModelClient {
 
         self.store_cached_websocket_session(WebsocketSession::default());
         activated
+    }
+
+    pub(crate) fn mark_transient_websocket_fallback(&self) {
+        self.state
+            .recover_websockets_on_next_session
+            .store(true, Ordering::Release);
     }
 
     fn build_responses_compatibility_headers(
@@ -1679,6 +1691,18 @@ impl ModelClientSession {
         self.websocket_session = WebsocketSession::default();
         activated
     }
+
+    pub(crate) fn try_switch_transient_fallback_transport(
+        &mut self,
+        session_telemetry: &SessionTelemetry,
+        model_info: &ModelInfo,
+    ) -> bool {
+        let activated = self.try_switch_fallback_transport(session_telemetry, model_info);
+        if activated {
+            self.client.mark_transient_websocket_fallback();
+        }
+        activated
+    }
 }
 
 fn neutral_headers(headers: ApiHeaderMap) -> std::collections::BTreeMap<String, String> {
@@ -2049,6 +2073,43 @@ fn provider_recovery_error_to_ruxex_error(error: ruxex_model_provider::ProviderE
 
 fn provider_error_to_ruxex_error(error: ProviderError) -> RuxexErr {
     provider_recovery_error_to_ruxex_error(error)
+}
+
+fn recover_websocket_fallback_for_new_session(
+    websockets_disabled: &AtomicBool,
+    recover_on_next_session: &AtomicBool,
+) {
+    if recover_on_next_session.swap(false, Ordering::AcqRel) {
+        // The previous turn exhausted its WebSocket retries and completed over HTTP. Let this new
+        // turn prewarm a fresh connection; retries within the failed turn stay on HTTP.
+        websockets_disabled.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod websocket_fallback_recovery_tests {
+    use super::*;
+
+    #[test]
+    fn transient_fallback_is_cleared_only_when_the_next_session_starts() {
+        let websockets_disabled = AtomicBool::new(true);
+        let recover_on_next_session = AtomicBool::new(true);
+
+        recover_websocket_fallback_for_new_session(&websockets_disabled, &recover_on_next_session);
+
+        assert!(!websockets_disabled.load(Ordering::Acquire));
+        assert!(!recover_on_next_session.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn persistent_fallback_is_not_cleared_without_a_recovery_marker() {
+        let websockets_disabled = AtomicBool::new(true);
+        let recover_on_next_session = AtomicBool::new(false);
+
+        recover_websocket_fallback_for_new_session(&websockets_disabled, &recover_on_next_session);
+
+        assert!(websockets_disabled.load(Ordering::Acquire));
+    }
 }
 
 struct ApiTelemetry {

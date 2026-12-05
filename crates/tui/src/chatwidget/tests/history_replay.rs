@@ -1212,6 +1212,7 @@ async fn thread_snapshot_replayed_stream_recovery_restores_previous_status_heade
     assert!(chat.active_cell_is_stream_tail());
 }
 
+
 #[tokio::test]
 async fn stream_recovery_restores_previous_status_header() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;

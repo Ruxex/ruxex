@@ -1,4 +1,5 @@
 use std::time::Duration;
+use std::time::Instant;
 
 use pretty_assertions::assert_eq;
 use ratatui::layout::Size;
@@ -50,6 +51,19 @@ async fn standalone_resize_draw_rechecks_settled_screen_size_once() {
         tui.terminal.size().expect("terminal size")
     );
     assert!(tui.screen_size.pending_recheck_at.is_none());
+}
+
+#[tokio::test]
+async fn immediate_draw_prepares_fresh_geometry_without_cancelling_resize_recheck() {
+    let mut tui = crate::tui::test_support::make_test_tui().expect("test tui");
+    let backend_size = tui.terminal.size().expect("backend size");
+    tui.terminal.last_known_screen_size = Size::new(/*width*/ 120, /*height*/ 40);
+    let pending_recheck = Instant::now() + Duration::from_secs(1);
+    tui.screen_size.pending_recheck_at = Some(pending_recheck);
+
+    assert_eq!(tui.prepare_draw_size().expect("fresh size"), backend_size);
+    assert_eq!(tui.screen_size.pending_draw_size, Some(backend_size));
+    assert_eq!(tui.screen_size.pending_recheck_at, Some(pending_recheck));
 }
 
 #[tokio::test]

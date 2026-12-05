@@ -299,7 +299,7 @@ impl ChatWidget {
             item @ ThreadItem::CommandExecution {
                 status: ruxex_app_server_protocol::CommandExecutionStatus::InProgress,
                 ..
-            } => self.on_command_execution_started(item),
+            } => self.on_command_execution_started(item, true),
             item @ ThreadItem::CommandExecution {
                 source: ExecCommandSource::Agent | ExecCommandSource::UnifiedExecStartup,
                 status:
@@ -369,7 +369,15 @@ impl ChatWidget {
                     ));
                 }
             }
-            ThreadItem::HookPrompt { .. } => {}
+            ThreadItem::HookPrompt { .. } => {
+                if hook_prompt_restores_status(
+                    self.turn_lifecycle.agent_turn_running,
+                    self.turn_lifecycle.last_turn_id.as_deref(),
+                    &turn_id,
+                ) {
+                    self.bottom_pane.ensure_status_indicator();
+                }
+            }
             ThreadItem::CollabAgentToolCall {
                 id,
                 tool,
@@ -399,5 +407,29 @@ impl ChatWidget {
         if matches!(replay_kind, Some(ReplayKind::ThreadSnapshot)) && turn_id.is_empty() {
             self.request_redraw();
         }
+    }
+}
+
+fn hook_prompt_restores_status(
+    agent_turn_running: bool,
+    last_turn_id: Option<&str>,
+    turn_id: &str,
+) -> bool {
+    agent_turn_running && last_turn_id == Some(turn_id)
+}
+
+#[cfg(test)]
+mod hook_prompt_status_tests {
+    use super::hook_prompt_restores_status;
+
+    #[test]
+    fn only_the_current_running_turn_restores_the_working_status() {
+        assert!(hook_prompt_restores_status(true, Some("turn-1"), "turn-1"));
+        assert!(!hook_prompt_restores_status(
+            false,
+            Some("turn-1"),
+            "turn-1"
+        ));
+        assert!(!hook_prompt_restores_status(true, Some("turn-2"), "turn-1"));
     }
 }

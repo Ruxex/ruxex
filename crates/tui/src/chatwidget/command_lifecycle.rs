@@ -16,7 +16,7 @@ impl ChatWidget {
         self.restore_reasoning_status_header();
     }
 
-    pub(super) fn on_command_execution_started(&mut self, item: ThreadItem) {
+    pub(super) fn on_command_execution_started(&mut self, item: ThreadItem, is_replay: bool) {
         let ThreadItem::CommandExecution {
             id,
             command,
@@ -31,7 +31,7 @@ impl ChatWidget {
         let (_command, parsed_cmd) = command_execution_command_and_parsed(command, command_actions);
         self.flush_answer_stream_with_separator();
         if is_unified_exec_source(*source) {
-            if *source == ExecCommandSource::UnifiedExecStartup {
+            if *source == ExecCommandSource::UnifiedExecStartup && !is_replay {
                 self.track_unified_exec_process_begin(id, process_id.as_deref(), command);
             }
             if !self.bottom_pane.is_task_running() {
@@ -194,12 +194,52 @@ impl ChatWidget {
         call_id: &str,
         process_id: Option<&str>,
     ) {
+        if let Some((_, exited)) = &mut self.pending_terminal_restore {
+            exited.insert(call_id.to_owned());
+        }
         let key = process_id.unwrap_or(call_id);
         let before = self.unified_exec_processes.len();
         self.unified_exec_processes
             .retain(|process| process.key != key);
         if self.unified_exec_processes.len() != before {
             self.sync_unified_exec_footer();
+        }
+    }
+
+    pub(crate) fn begin_background_terminal_restore(&mut self) -> uuid::Uuid {
+        let request_id = uuid::Uuid::new_v4();
+        self.pending_terminal_restore = Some((request_id, HashSet::new()));
+        request_id
+    }
+
+    pub(crate) fn restore_background_terminals(
+        &mut self,
+        request_id: uuid::Uuid,
+        terminals: Vec<ruxex_app_server_protocol::ThreadBackgroundTerminal>,
+    ) {
+        let Some((_, exited)) = self
+            .pending_terminal_restore
+            .take_if(|(pending_id, _)| *pending_id == request_id)
+        else {
+            return;
+        };
+        merge_restored_background_terminals(&mut self.unified_exec_processes, terminals, &exited);
+        self.sync_unified_exec_footer();
+    }
+
+    pub(crate) fn clear_background_terminals(&mut self) {
+        self.pending_terminal_restore = None;
+        self.unified_exec_processes.clear();
+        self.sync_unified_exec_footer();
+    }
+
+    pub(crate) fn cancel_background_terminal_restore(&mut self, request_id: uuid::Uuid) {
+        if self
+            .pending_terminal_restore
+            .as_ref()
+            .is_some_and(|(pending_id, _)| *pending_id == request_id)
+        {
+            self.pending_terminal_restore = None;
         }
     }
 
@@ -469,5 +509,77 @@ impl ChatWidget {
         if is_user_shell {
             self.maybe_send_next_queued_input();
         }
+    }
+}
+
+fn merge_restored_background_terminals(
+    processes: &mut Vec<UnifiedExecProcessSummary>,
+    terminals: Vec<ruxex_app_server_protocol::ThreadBackgroundTerminal>,
+    exited_item_ids: &HashSet<String>,
+) {
+    for terminal in terminals {
+        if !exited_item_ids.contains(&terminal.item_id)
+            && !processes
+                .iter()
+                .any(|process| process.key == terminal.process_id)
+        {
+            processes.push(UnifiedExecProcessSummary {
+                key: terminal.process_id,
+                call_id: terminal.item_id,
+                command_display: terminal.command,
+                recent_chunks: Vec::new(),
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restored_terminals_skip_exited_items_and_merge_by_process_id() {
+        let mut processes = vec![UnifiedExecProcessSummary {
+            key: "existing-process".to_string(),
+            call_id: "existing-item".to_string(),
+            command_display: "existing".to_string(),
+            recent_chunks: Vec::new(),
+        }];
+        let terminals = vec![
+            ruxex_app_server_protocol::ThreadBackgroundTerminal {
+                item_id: "exited-item".to_string(),
+                process_id: "exited-process".to_string(),
+                command: "exited".to_string(),
+                cwd: ruxex_utils_path_uri::LegacyAppPathString::from_string("/tmp"),
+                os_pid: None,
+                cpu_percent: None,
+                rss_kb: None,
+            },
+            ruxex_app_server_protocol::ThreadBackgroundTerminal {
+                item_id: "new-item".to_string(),
+                process_id: "new-process".to_string(),
+                command: "new".to_string(),
+                cwd: ruxex_utils_path_uri::LegacyAppPathString::from_string("/tmp"),
+                os_pid: None,
+                cpu_percent: None,
+                rss_kb: None,
+            },
+            ruxex_app_server_protocol::ThreadBackgroundTerminal {
+                item_id: "duplicate-item".to_string(),
+                process_id: "existing-process".to_string(),
+                command: "duplicate".to_string(),
+                cwd: ruxex_utils_path_uri::LegacyAppPathString::from_string("/tmp"),
+                os_pid: None,
+                cpu_percent: None,
+                rss_kb: None,
+            },
+        ];
+        let exited = HashSet::from(["exited-item".to_string()]);
+
+        merge_restored_background_terminals(&mut processes, terminals, &exited);
+
+        assert_eq!(processes.len(), 2);
+        assert_eq!(processes[1].key, "new-process");
+        assert_eq!(processes[1].call_id, "new-item");
     }
 }

@@ -4,7 +4,7 @@
 | --- | --- |
 | Status | Deferred |
 | Scope | Features that are not default-on App Server protocol changes and are not otherwise eligible for proactive import |
-| Source | Audit decision: Deferred (338) |
+| Source | Audit decisions: 338 historical + 23 supplemental |
 | Grouping | Keep grouped by future adoption trigger; re-audit when the trigger occurs |
 
 Deferred does not mean rejected. It means no implementation is planned under
@@ -24,3 +24,5 @@ the current adoption gate.
 | `3fd5160cd6c78f2051bb54359d53f09207171733` — Honor the configured product SKU in remote plugin requests (#47116) | `N/A` | No implementation; Ruxex has no remote plugin request path | Deferred | Re-audit if Ruxex retains remote marketplace/plugin backend requests or adopts a product-SKU App Server contract |
 | `f07aaf920b14d7a746e435add34b8bbd37da5da6` — Highlight selected newlines in the transcript view (#47068) | `N/A` | No implementation; TUI-only adoption gate not met | Deferred | Re-audit if Ruxex explicitly prioritizes newline selection highlighting or the behavior becomes part of an App Server-backed contract |
 | `f3037cafd32b2097dae718eb86bcc9182dc0a5d1` — Refresh host-supplied cloud skills at turn startup (#47074) | `N/A` | No implementation; Ruxex has no retained cloud skill provider boundary | Deferred | Re-audit if Ruxex adopts host-supplied cloud skills or an associated App Server contract |
+
+The 2026-10-26–2026-11-30 content review deferred 23 feature/performance changes; see M01 in `../import-plan.md`. Revisit only for a measured Ruxex regression or explicit feature selection.

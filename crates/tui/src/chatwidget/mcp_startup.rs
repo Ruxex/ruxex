@@ -199,6 +199,11 @@ impl ChatWidget {
         self.mcp_startup_expected_servers = Some(server_names.into_iter().collect());
     }
 
+    /// Shared app servers and subagents report startup only for servers they actually start.
+    pub(crate) fn track_reported_mcp_startup_servers(&mut self) {
+        self.set_mcp_startup_expected_servers(std::iter::empty::<String>());
+    }
+
     pub(super) fn finish_mcp_startup(&mut self, failed: Vec<String>, cancelled: Vec<String>) {
         if !cancelled.is_empty() {
             self.add_mcp_startup_warning(

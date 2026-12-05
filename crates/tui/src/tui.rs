@@ -88,6 +88,7 @@ pub type Terminal = CustomTerminal<CrosstermBackend<Stdout>>;
 pub(crate) struct InitializedTerminal {
     pub(crate) terminal: Terminal,
     pub(crate) enhanced_keys_supported: bool,
+    pub(crate) alternate_scroll_enabled: bool,
     pub(crate) stderr_guard: terminal_stderr::TerminalStderrGuard,
 }
 
@@ -102,11 +103,20 @@ fn should_emit_notification(condition: NotificationCondition, terminal_focused: 
     }
 }
 
+fn restore_alternate_scroll_mode(writer: &mut impl Write, initially_enabled: bool) -> Result<()> {
+    if initially_enabled {
+        execute!(writer, EnableAlternateScroll)
+    } else {
+        execute!(writer, DisableAlternateScroll)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Write as _;
 
     use super::clear_for_viewport_change;
+    use super::restore_alternate_scroll_mode;
     use super::should_emit_notification;
     use crate::custom_terminal::Terminal as CustomTerminal;
     use crate::test_backend::VT100Backend;
@@ -137,6 +147,19 @@ mod tests {
             NotificationCondition::Unfocused,
             /*terminal_focused*/ false
         ));
+    }
+
+    #[test]
+    fn alternate_scroll_mode_restores_its_startup_value() {
+        for (initially_enabled, expected) in [
+            (true, b"\x1b[?1007h".as_slice()),
+            (false, b"\x1b[?1007l".as_slice()),
+        ] {
+            let mut output = Vec::new();
+            restore_alternate_scroll_mode(&mut output, initially_enabled)
+                .expect("restore alternate-scroll mode");
+            assert_eq!(output, expected);
+        }
     }
 
     #[test]
@@ -383,6 +406,7 @@ pub(crate) fn init() -> Result<InitializedTerminal> {
                     "terminal startup probes failed: {err}"
                 );
                 crate::terminal_probe::StartupProbe {
+                    alternate_scroll_enabled: None,
                     cursor_position: None,
                     default_colors: None,
                     keyboard_enhancement_supported: None,
@@ -410,6 +434,7 @@ pub(crate) fn init() -> Result<InitializedTerminal> {
     let initialized_terminal = InitializedTerminal {
         terminal: tui,
         enhanced_keys_supported,
+        alternate_scroll_enabled: startup_probe.alternate_scroll_enabled.unwrap_or(false),
         stderr_guard,
     };
     restore_guard.active = false;
@@ -469,6 +494,7 @@ pub struct Tui {
     scrollback: ScrollbackStrategy,
     // When false, overlays stay on the inline screen.
     alt_screen_enabled: bool,
+    initial_alternate_scroll_enabled: bool,
     // Keeps unmanaged process stderr writes out of the inline viewport.
     _stderr_guard: terminal_stderr::TerminalStderrGuard,
 }
@@ -494,6 +520,7 @@ impl Tui {
     pub(crate) fn new(
         terminal: Terminal,
         enhanced_keys_supported: bool,
+        initial_alternate_scroll_enabled: bool,
         stderr_guard: terminal_stderr::TerminalStderrGuard,
         brand_profile: Option<Arc<dyn crate::brand::TuiBrandProfile>>,
     ) -> Self {
@@ -531,6 +558,7 @@ impl Tui {
             notification_condition: NotificationCondition::default(),
             scrollback,
             alt_screen_enabled: true,
+            initial_alternate_scroll_enabled,
             _stderr_guard: stderr_guard,
         }
     }
@@ -633,6 +661,12 @@ impl Tui {
 
         if let Err(err) = terminal_stderr::resume() {
             tracing::warn!("failed to suppress terminal stderr after external program: {err}");
+        }
+        // An editor's suspend/resume cycle can change termios behind crossterm's raw-mode cache.
+        // Clear that cache so set_modes actually restores raw mode.
+        #[cfg(unix)]
+        if let Err(err) = reapply_raw_mode_after_resume() {
+            tracing::warn!("failed to reset raw mode after external program: {err}");
         }
         if let Err(err) = set_modes() {
             tracing::warn!("failed to re-enable terminal modes after external program: {err}");
@@ -738,8 +772,11 @@ impl Tui {
         if !self.alt_screen_enabled {
             return Ok(());
         }
-        // Disable alternate scroll when leaving alt-screen
-        let _ = execute!(self.terminal.backend_mut(), DisableAlternateScroll);
+        // Restore the terminal's setting from startup instead of imposing a default.
+        let _ = restore_alternate_scroll_mode(
+            self.terminal.backend_mut(),
+            self.initial_alternate_scroll_enabled,
+        );
         let _ = execute!(self.terminal.backend_mut(), LeaveAlternateScreen);
         self.terminal.invalidate_cursor_state();
         if let Some(saved) = self.alt_saved_viewport.take() {
@@ -946,6 +983,8 @@ impl Tui {
         screen_size: Size,
         draw_fn: impl FnOnce(&mut custom_terminal::Frame),
     ) -> Result<()> {
+        // This draw uses the caller's resolved geometry directly, so consume its reservation.
+        self.screen_size.pending_draw_size = None;
         // If we are resuming from ^Z, we need to prepare the resume action now so we can apply it
         // in the synchronized update.
         #[cfg(unix)]

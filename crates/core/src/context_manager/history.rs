@@ -67,6 +67,10 @@ pub(crate) struct ContextManager {
     /// Monotonic user-input/reset revision, independent of compaction's history generation.
     user_message_revision: u64,
     token_info: Option<TokenUsageInfo>,
+    /// Items at this index and later are estimated on top of the latest server usage.
+    last_server_reported_usage_item_count: usize,
+    /// Index just after the latest model output, including outputs without usable usage.
+    last_model_output_item_count: Option<usize>,
     /// Reference context snapshot used for diffing and producing model-visible
     /// settings update items.
     ///
@@ -138,6 +142,8 @@ impl ContextManager {
             token_info: TokenUsageInfo::new_or_append(
                 &None, &None, /*model_context_window*/ None,
             ),
+            last_server_reported_usage_item_count: 0,
+            last_model_output_item_count: None,
             reference_context_item: None,
             world_state_baseline: None,
         }
@@ -177,7 +183,10 @@ impl ContextManager {
     }
 
     pub(crate) fn set_token_info(&mut self, info: Option<TokenUsageInfo>) {
-        self.token_info = info;
+        let covered_item_count = self
+            .last_model_output_item_count
+            .unwrap_or(self.items.len());
+        self.set_token_info_with_boundary(info, covered_item_count);
     }
 
     pub(crate) fn set_reference_context_item(&mut self, item: Option<TurnContextItem>) {
@@ -268,6 +277,9 @@ impl ContextManager {
                     .unwrap_or_else(|| with_serialization_allowance(policy));
                 truncate_function_output_payload(output, policy, estimate_audio_token_count);
             }
+            if is_model_generated_item(&processed.item) {
+                self.last_model_output_item_count = Some(self.items.len() + 1);
+            }
             Arc::make_mut(&mut self.items).push(processed);
         }
     }
@@ -350,6 +362,7 @@ impl ContextManager {
             // its corresponding counterpart to keep the invariants intact without
             // running a full normalization pass.
             normalize::remove_corresponding_for(items, &removed.item);
+            self.reset_last_usage_boundary();
             self.world_state_baseline = None;
         }
     }
@@ -363,6 +376,7 @@ impl ContextManager {
         self.retained_context = Arc::default();
         self.user_message_revision = self.user_message_revision.saturating_add(1);
         self.items = Arc::new(items);
+        self.reset_last_usage_boundary();
         self.history_version = self.history_version.saturating_add(1);
         self.reset_version = self.history_version;
         self.world_state_baseline = None;
@@ -374,6 +388,7 @@ impl ContextManager {
         _reviewer_compaction_hash: Option<&str>,
     ) -> bool {
         self.items = Arc::new(items);
+        self.reset_last_usage_boundary();
         self.history_version = self.history_version.saturating_add(1);
         self.reset_version = self.history_version;
         self.world_state_baseline = None;
@@ -472,13 +487,39 @@ impl ContextManager {
         usage: &TokenUsage,
         amount: Option<f64>,
         model_context_window: Option<i64>,
+        input_item_count: usize,
     ) {
-        self.token_info = TokenUsageInfo::new_or_append_with_amount(
+        let info = TokenUsageInfo::new_or_append_with_amount(
             &self.token_info,
             &Some(usage.clone()),
             amount,
             model_context_window,
         );
+        let covered_item_count = self
+            .last_model_output_item_count
+            .unwrap_or(0)
+            .max(input_item_count);
+        self.set_token_info_with_boundary(info, covered_item_count);
+    }
+
+    pub(crate) fn set_token_info_with_boundary(
+        &mut self,
+        info: Option<TokenUsageInfo>,
+        covered_item_count: usize,
+    ) {
+        self.last_server_reported_usage_item_count = covered_item_count.min(self.items.len());
+        self.token_info = info;
+    }
+
+    fn reset_last_usage_boundary(&mut self) {
+        self.last_model_output_item_count = self
+            .items
+            .iter()
+            .rposition(|envelope| is_model_generated_item(&envelope.item))
+            .map(|index| index + 1);
+        self.last_server_reported_usage_item_count = self
+            .last_model_output_item_count
+            .unwrap_or(self.items.len());
     }
 
     fn get_non_last_reasoning_items_tokens(&self) -> i64 {
@@ -493,7 +534,7 @@ impl ContextManager {
 
         self.items
             .iter()
-            .take(last_user_index)
+            .take(last_user_index.min(self.last_server_reported_usage_item_count))
             .filter(|envelope| {
                 matches!(
                     &envelope.item,
@@ -509,15 +550,14 @@ impl ContextManager {
 
     // These are local items added after the most recent model-emitted item.
     // They are not reflected in `last_token_usage.total_tokens`.
-    fn items_after_last_model_generated_item(
+    fn items_since_last_usage(
         &self,
     ) -> impl Clone + ExactSizeIterator<Item = &ResponseItem> + DoubleEndedIterator {
-        let start = self
-            .items
+        self.items[self
+            .last_server_reported_usage_item_count
+            .min(self.items.len())..]
             .iter()
-            .rposition(|envelope| is_model_generated_item(&envelope.item))
-            .map_or(self.items.len(), |index| index.saturating_add(1));
-        self.items[start..].iter().map(|envelope| &envelope.item)
+            .map(|envelope| &envelope.item)
     }
 
     /// When true, the server already accounted for past reasoning tokens and
@@ -528,16 +568,16 @@ impl ContextManager {
             .as_ref()
             .map(|info| info.last_token_usage.total_tokens)
             .unwrap_or(0);
-        let items_after_last_model_generated_tokens = self
-            .items_after_last_model_generated_item()
+        let unreported_tokens = self
+            .items_since_last_usage()
             .map(estimate_item_token_count)
             .fold(0i64, i64::saturating_add);
         if server_reasoning_included {
-            last_tokens.saturating_add(items_after_last_model_generated_tokens)
+            last_tokens.saturating_add(unreported_tokens)
         } else {
             last_tokens
                 .saturating_add(self.get_non_last_reasoning_items_tokens())
-                .saturating_add(items_after_last_model_generated_tokens)
+                .saturating_add(unreported_tokens)
         }
     }
 
@@ -559,6 +599,10 @@ impl ContextManager {
 
         // strip audio when model does not support it
         normalize::strip_audio_when_unsupported(input_modalities, items);
+        self.last_model_output_item_count = items
+            .iter()
+            .rposition(|envelope| is_model_generated_item(&envelope.item))
+            .map(|index| index + 1);
     }
 
     /// Walk backward from a rollback cut and trim contiguous pre-turn context-update items.
@@ -1093,6 +1137,44 @@ mod tests {
             &[ContentItem::InputText {
                 text: "kept".to_string(),
             }]
+        );
+    }
+
+    #[test]
+    fn estimates_response_items_after_last_reported_usage() {
+        let mut history = ContextManager::new();
+        let input = message("user", "question before the request");
+        history.record_items([&input], TruncationPolicy::Tokens(1_000));
+        history.update_token_info(
+            &TokenUsage {
+                total_tokens: 100,
+                ..TokenUsage::default()
+            },
+            None,
+            None,
+            /*input_item_count*/ 1,
+        );
+
+        let partial_response = message("assistant", "response without a usable usage report");
+        history.record_items([&partial_response], TruncationPolicy::Tokens(1_000));
+
+        assert_eq!(
+            history.get_total_token_usage(/*server_reasoning_included*/ true),
+            100 + estimate_item_token_count(&partial_response),
+        );
+
+        history.update_token_info(
+            &TokenUsage {
+                total_tokens: 200,
+                ..TokenUsage::default()
+            },
+            None,
+            None,
+            /*input_item_count*/ 1,
+        );
+        assert_eq!(
+            history.get_total_token_usage(/*server_reasoning_included*/ true),
+            200,
         );
     }
 

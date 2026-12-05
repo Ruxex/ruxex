@@ -17,13 +17,13 @@ pub fn fuzzy_match(haystack: &str, needle: &str) -> Option<(Vec<usize>, i32)> {
     let mut lowered_chars: Vec<char> = Vec::new();
     let mut lowered_to_orig_char_idx: Vec<usize> = Vec::new();
     for (orig_idx, ch) in haystack.chars().enumerate() {
-        for lc in ch.to_lowercase() {
+        for lc in fold_char(ch) {
             lowered_chars.push(lc);
             lowered_to_orig_char_idx.push(orig_idx);
         }
     }
 
-    let lowered_needle: Vec<char> = needle.to_lowercase().chars().collect();
+    let lowered_needle: Vec<char> = needle.chars().flat_map(fold_char).collect();
 
     let mut result_orig_indices: Vec<usize> = Vec::with_capacity(lowered_needle.len());
     let mut first_lower_pos: Option<usize> = None;
@@ -63,6 +63,22 @@ pub fn fuzzy_match(haystack: &str, needle: &str) -> Option<(Vec<usize>, i32)> {
     Some((result_orig_indices, score))
 }
 
+/// Normalize text for exact and prefix comparisons consistently with [`fuzzy_match`].
+pub fn fold_for_match(text: &str) -> String {
+    text.chars().flat_map(fold_char).collect()
+}
+
+// Simple case folding equates case variants without expanding ß to ss.
+// Lowercasing afterwards preserves expansions such as İ → i̇.
+fn fold_char(ch: char) -> std::char::ToLowercase {
+    let ch = if ch.is_ascii() {
+        ch
+    } else {
+        nucleo::chars::to_lower_case(ch)
+    };
+    ch.to_lowercase()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -92,6 +108,12 @@ mod tests {
     #[test]
     fn unicode_german_sharp_s_casefold() {
         assert!(fuzzy_match("straße", "strasse").is_none());
+    }
+
+    #[test]
+    fn unicode_casefold_matches_greek_final_sigma() {
+        assert_eq!(fuzzy_match("ΟΣ", "ος"), Some((vec![0, 1], -100)));
+        assert_eq!(fuzzy_match("ος", "σ"), Some((vec![1], 0)));
     }
 
     #[test]

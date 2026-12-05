@@ -3,6 +3,12 @@
 This directory records whether changes from the OpenAI Codex upstream repository
 should be manually adapted to Ruxex.
 
+## Current maintenance policy and coverage
+
+Ruxex is in maintenance mode. Prioritize bug fixes for retained functionality. New features, broad refactors, and routine maintenance remain deferred unless a substantial feature is selected separately. A commit is not ready to implement until its diff has been checked against Ruxex's retained behavior and architecture.
+
+The completed semantic audit recorded in the historical plan covers 2026-09-19 through 2026-10-23 UTC. Date ledgers now also contain a preliminary inventory for 2026-10-26 through 2026-11-30 UTC (1,819 commits). That supplemental inventory was read from upstream `main` at `c69fa8fee98a768903ac168e698a098964642eea`. Content and Ruxex-area review classified 47 retained bug fixes, 4 review-gated changes, 23 deferred changes, and 33 excluded changes among 107 candidates. The exact source diff still needs line-level review before each adaptation; no production changes have been made.
+
 ## Audit scope
 
 - Upstream repository: <https://github.com/openai/codex>
@@ -136,6 +142,7 @@ implement immediately. The import plan must distinguish at least these states:
 - `Waiting for Ruxex E2E` — the behavior needs Ruxex-specific regression
   coverage before implementation;
 - `Waiting for user decision` — the audit rules require an explicit decision;
+- `Waiting for diff audit` — a preliminary title/path screen identified a candidate, but semantic compatibility has not been checked;
 - `Implemented` — the bundle was manually adapted and verified; and
 - `Do not import` — the reconstructed bundle is outside Ruxex's scope.
 

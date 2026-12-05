@@ -65,6 +65,7 @@ impl ChatWidget {
         self.bottom_pane
             .set_queue_submissions(/*queue_submissions*/ false);
         if previous_thread_id != self.thread_id {
+            self.clear_background_terminals();
             self.clear_thread_usage_state();
         }
         self.turn_lifecycle.reset_thread();
@@ -256,6 +257,7 @@ impl ChatWidget {
             /*last_agent_message*/ None, /*completion*/ None, /*from_replay*/ true,
         );
         self.turn_lifecycle.reset_thread();
+        self.clear_background_terminals();
         self.review = Default::default();
         self.transcript.take_active_cell();
         self.transcript.reset_copy_history();

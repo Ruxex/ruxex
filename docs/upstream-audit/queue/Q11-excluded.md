@@ -4,7 +4,7 @@
 | --- | --- |
 | Status | Do not import |
 | Scope | Removed functionality and Codex-only infrastructure |
-| Source | Audit decision: Do not import (350) |
+| Source | Audit decisions: 350 historical + 33 supplemental |
 | Grouping | Never add to an implementation bundle |
 
 These entries remain in the date ledgers and import plan for auditability, but
@@ -33,3 +33,5 @@ must not produce Ruxex production or test changes.
 | `e51aacad602dec4108db0d2f62bb7f40c6ced56c` — Include attributed previews in agent message board notifications (#47075) | `N/A` | Do not import | Ruxex does not retain the agent message-board extension, notification transport, or context contract. |
 | `c37b7307db57ab8510af14426f739a23e8186679` — Format analytics credit usage with consistent decimal precision (#47086) | `N/A` | Do not import | Ruxex does not retain the upstream Chat Analytics UI, data model, or rendering path; importing the formatting change would reintroduce removed functionality. |
 | `7e8878f60560f8ff964fe38712e53def06402db7` — Preserve PowerShell relative paths in the elevated Windows sandbox (#49690) | `N/A` | Do not import | Ruxex does not retain the upstream Windows sandbox service or ACL runtime path. |
+
+The 2026-10-26–2026-11-30 content review excluded 33 commits tied to removed Codex behavior or unsupported platforms; see M01 in `../import-plan.md`.

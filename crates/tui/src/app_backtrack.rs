@@ -446,32 +446,91 @@ pub(crate) fn backtrack_revert_before_turn_id(
     nth_user_message: usize,
     prompt: &mut UserMessage,
 ) -> Result<String> {
-    let (start_turn, start_item) = match start_item {
-        Some((turn_id, item_id)) => turns
+    let loaded = match start_item {
+        Some((turn_id, item_id)) => {
+            let start_turn = turns
+                .iter()
+                .position(|turn| turn.id == *turn_id)
+                .ok_or_else(|| {
+                    color_eyre::eyre::eyre!("the loaded history boundary no longer exists")
+                })?;
+            turns
+                .iter()
+                .enumerate()
+                .map(|(index, turn)| {
+                    let item = if index < start_turn {
+                        None
+                    } else if index == start_turn {
+                        Some(item_id.clone())
+                    } else {
+                        turn.items.first().map(|item| item.id().to_string())
+                    };
+                    (turn.id.clone(), item)
+                })
+                .collect()
+        }
+        None => Vec::new(),
+    };
+    let mut turns = turns.to_vec();
+    backtrack_revert_before_turn_id_with_boundaries(&mut turns, &loaded, nth_user_message, prompt)
+}
+
+pub(crate) fn loaded_prompt_boundaries(turns: &[Turn]) -> Vec<(String, Option<String>)> {
+    let turns = match turns.split_last() {
+        Some((tail, earlier)) if tail.status == TurnStatus::InProgress && tail.items.is_empty() => {
+            earlier
+        }
+        _ => turns,
+    };
+    turns
+        .iter()
+        .map(|turn| {
+            (
+                turn.id.clone(),
+                turn.items.first().map(|item| item.id().to_string()),
+            )
+        })
+        .collect()
+}
+
+pub(crate) fn backtrack_revert_before_turn_id_with_boundaries(
+    turns: &mut Vec<Turn>,
+    loaded: &[(String, Option<String>)],
+    nth_user_message: usize,
+    prompt: &mut UserMessage,
+) -> Result<String> {
+    let boundary_missing =
+        || color_eyre::eyre::eyre!("the loaded history boundary no longer exists");
+    let mut offsets = vec![0; turns.len()];
+    if let Some((tail, _)) = loaded.last() {
+        let tail_index = turns
             .iter()
-            .position(|turn| turn.id == *turn_id)
-            .and_then(|index| {
-                turns[index]
+            .position(|turn| turn.id == *tail)
+            .ok_or_else(boundary_missing)?;
+        let mut loaded = loaded.iter().rev();
+        for index in (0..=tail_index).rev() {
+            let turn = &turns[index];
+            offsets[index] = match loaded.next() {
+                Some((id, _)) if *id != turn.id => return Err(boundary_missing()),
+                Some((_, Some(item_id))) => turn
                     .items
                     .iter()
                     .position(|item| item.id() == item_id)
-                    .map(|item| (index, item))
-            })
-            .ok_or_else(|| {
-                color_eyre::eyre::eyre!("the loaded history boundary no longer exists")
-            })?,
-        None => (0, 0),
-    };
+                    .ok_or_else(boundary_missing)?,
+                _ => turn.items.len(),
+            };
+        }
+        if loaded.any(|(_, item)| item.is_some()) {
+            return Err(boundary_missing());
+        }
+    }
     let mut visible_user_messages_seen = 0_usize;
     let mut review_mode = false;
-    for (turn_index, turn) in turns.iter().enumerate().skip(start_turn) {
-        let hidden_nested_review_turn = turn_index > start_turn
+    for (turn_index, turn) in turns.iter().enumerate() {
+        let first_item = offsets[turn_index];
+        let hidden_nested_review_turn = turn_index > 0
             && turns.get(turn_index - 1).is_some_and(|previous| {
-                let previous_items = if turn_index - 1 == start_turn {
-                    &previous.items[start_item..]
-                } else {
-                    &previous.items
-                };
+                let previous_items = &previous.items[offsets[turn_index - 1]..];
                 is_hidden_nested_review_turn(previous, turn)
                     && previous_items
                         .iter()
@@ -480,11 +539,6 @@ pub(crate) fn backtrack_revert_before_turn_id(
                         .iter()
                         .any(|item| matches!(item, ThreadItem::ExitedReviewMode { .. }))
             });
-        let first_item = if turn_index == start_turn {
-            start_item
-        } else {
-            0
-        };
         // Clipped items affect whether an input is a steer, but were never displayed and
         // therefore must not change the transcript's review visibility or prompt ordinals.
         let mut user_messages_in_turn = turn.items[..first_item]
@@ -544,7 +598,12 @@ pub(crate) fn backtrack_revert_before_turn_id(
             }
             prompt.mention_bindings = mention_bindings_from_user_inputs(content, &display.message);
 
-            return Ok(turn.id.clone());
+            let before_turn_id = turn.id.clone();
+            turns.truncate(turn_index);
+            for (turn, offset) in turns.iter_mut().zip(offsets) {
+                turn.items.drain(..offset);
+            }
+            return Ok(before_turn_id);
         }
     }
 
@@ -722,6 +781,62 @@ mod tests {
             .expect("later prompt should resolve"),
             "turn-2".to_string()
         );
+    }
+
+    #[test]
+    fn backtrack_uses_each_loaded_turn_boundary_after_interleaved_history() {
+        let mut turns = vec![
+            turn("first", TurnStatus::Completed, 1),
+            turn("second", TurnStatus::Completed, 1),
+            turn("third", TurnStatus::Completed, 1),
+            turn("fourth", TurnStatus::Interrupted, 1),
+        ];
+        turns[1].items[0] = ThreadItem::UserMessage {
+            id: "user-second".to_string(),
+            client_id: None,
+            content: vec![UserInput::Text {
+                text: "repeated prompt".to_string(),
+                text_elements: Vec::new(),
+            }],
+        };
+        turns[3].items[0] = ThreadItem::UserMessage {
+            id: "user-fourth".to_string(),
+            client_id: None,
+            content: vec![UserInput::Text {
+                text: "repeated prompt".to_string(),
+                text_elements: Vec::new(),
+            }],
+        };
+        for index in [0, 2] {
+            turns[index].items.push(ThreadItem::ContextCompaction {
+                id: format!("tail-{index}"),
+            });
+        }
+        let mut visible_snapshot = turns[..3].to_vec();
+        visible_snapshot[0].items.remove(0);
+        visible_snapshot[2].items.remove(0);
+        visible_snapshot[1].items.clear();
+        let boundaries = loaded_prompt_boundaries(&visible_snapshot);
+
+        let before = backtrack_revert_before_turn_id_with_boundaries(
+            &mut turns,
+            &boundaries,
+            0,
+            &mut prompt("repeated prompt"),
+        )
+        .expect("visible prompt should resolve to its own turn");
+
+        assert_eq!(before, "fourth");
+        assert_eq!(
+            turns
+                .iter()
+                .map(|turn| turn.id.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "second", "third"]
+        );
+        assert_eq!(turns[0].items.len(), 1);
+        assert!(turns[1].items.is_empty());
+        assert_eq!(turns[2].items.len(), 1);
     }
 
     #[test]

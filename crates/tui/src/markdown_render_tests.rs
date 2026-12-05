@@ -134,6 +134,12 @@ fn headings() {
 }
 
 #[test]
+fn list_heading_keeps_inline_code_on_its_own_content_line() {
+    let text = render_markdown_text("- # Reading\n  `gauge` value");
+    assert_eq!(plain_lines(&text), vec!["- # Reading", "  gauge value"]);
+}
+
+#[test]
 fn blockquote_single() {
     let text = render_markdown_text("> Blockquote");
     let expected = Text::from(Line::from_iter(["> ", "Blockquote"]).green());

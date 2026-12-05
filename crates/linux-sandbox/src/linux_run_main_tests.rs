@@ -28,27 +28,29 @@ fn read_only_file_system_policy() -> FileSystemSandboxPolicy {
 }
 
 #[test]
-fn detects_proc_mount_invalid_argument_failure() {
-    let stderr = "bwrap: Can't mount proc on /newroot/proc: Invalid argument";
-    assert!(is_proc_mount_failure(stderr));
+fn detects_proc_mount_failures_for_old_and_new_bubblewrap() {
+    for destination in ["/newroot/proc", "/proc"] {
+        for error in [
+            "Invalid argument",
+            "Operation not permitted",
+            "Permission denied",
+        ] {
+            let stderr = format!("bwrap: Can't mount proc on {destination}: {error}\n");
+            assert!(is_proc_mount_failure(&stderr), "{stderr}");
+        }
+    }
 }
 
 #[test]
-fn detects_proc_mount_operation_not_permitted_failure() {
-    let stderr = "bwrap: Can't mount proc on /newroot/proc: Operation not permitted";
-    assert!(is_proc_mount_failure(stderr));
-}
-
-#[test]
-fn detects_proc_mount_permission_denied_failure() {
-    let stderr = "bwrap: Can't mount proc on /newroot/proc: Permission denied";
-    assert!(is_proc_mount_failure(stderr));
-}
-
-#[test]
-fn ignores_non_proc_mount_errors() {
-    let stderr = "bwrap: Can't bind mount /dev/null: Operation not permitted";
-    assert!(!is_proc_mount_failure(stderr));
+fn ignores_unrelated_proc_mount_errors() {
+    for stderr in [
+        "bwrap: Can't bind mount /dev/null: Operation not permitted",
+        "bwrap: Can't mount proc on /proc-other: Operation not permitted",
+        "bwrap: Can't mount proc on /proc: Limit exceeded (ENOSPC)",
+        "bwrap: Can't mount proc on /newroot/proc: Limit exceeded (ENOSPC)\nbwrap: Permission denied",
+    ] {
+        assert!(!is_proc_mount_failure(stderr), "{stderr}");
+    }
 }
 
 #[test]

@@ -154,21 +154,20 @@ pub(super) async fn ensure_conversation_listener(
             )));
         }
     };
-    let thread_state = {
-        let pending_thread_unloads = listener_task_context.pending_thread_unloads.lock().await;
-        if pending_thread_unloads.contains(&conversation_id) {
-            return Err(invalid_request(format!(
-                "thread {conversation_id} is closing; retry after the thread is closed"
-            )));
-        }
-        let Some(thread_state) = listener_task_context
-            .thread_state_manager
-            .try_ensure_connection_subscribed(conversation_id, connection_id, raw_events_enabled)
-            .await
-        else {
-            return Ok(EnsureConversationListenerResult::ConnectionClosed);
-        };
-        thread_state
+    // Keep unload from beginning between subscriber registration and listener task startup.
+    // Otherwise the thread can be removed after subscribing but before the listener consumes it.
+    let pending_thread_unloads = listener_task_context.pending_thread_unloads.lock().await;
+    if pending_thread_unloads.contains(&conversation_id) {
+        return Err(invalid_request(format!(
+            "thread {conversation_id} is closing; retry after the thread is closed"
+        )));
+    }
+    let Some(thread_state) = listener_task_context
+        .thread_state_manager
+        .try_ensure_connection_subscribed(conversation_id, connection_id, raw_events_enabled)
+        .await
+    else {
+        return Ok(EnsureConversationListenerResult::ConnectionClosed);
     };
     if let Err(error) = ensure_listener_task_running(
         listener_task_context.clone(),
@@ -178,12 +177,14 @@ pub(super) async fn ensure_conversation_listener(
     )
     .await
     {
+        drop(pending_thread_unloads);
         let _ = listener_task_context
             .thread_state_manager
             .unsubscribe_connection_from_thread(conversation_id, connection_id)
             .await;
         return Err(error);
     }
+    drop(pending_thread_unloads);
     Ok(EnsureConversationListenerResult::Attached)
 }
 
@@ -396,10 +397,23 @@ pub(super) async fn ensure_listener_task_running(
             }
         }
 
-        let mut thread_state = thread_state.lock().await;
-        if thread_state.listener_generation == listener_generation {
-            thread_state_manager.unregister_listener_command_tx(conversation_id);
-            thread_state.clear_listener();
+        let pending_interrupts = {
+            let mut thread_state = thread_state.lock().await;
+            if thread_state.listener_generation == listener_generation {
+                thread_state_manager.unregister_listener_command_tx(conversation_id);
+                thread_state.clear_listener();
+                std::mem::take(&mut thread_state.pending_interrupts)
+            } else {
+                Vec::new()
+            }
+        };
+        for (_, request_id) in pending_interrupts {
+            outgoing_for_task
+                .send_error(
+                    request_id,
+                    invalid_request("thread listener stopped before the interrupt completed"),
+                )
+                .await;
         }
     });
     Ok(())

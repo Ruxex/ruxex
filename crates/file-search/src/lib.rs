@@ -26,6 +26,7 @@ use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
 use tokio::process::Command;
+use unicode_segmentation::UnicodeSegmentation;
 
 #[cfg(test)]
 use nucleo::Utf32Str;
@@ -44,12 +45,8 @@ pub use cli::Cli;
 /// * `path`  – Path to the matched entry (file or directory), relative to the
 ///   search directory.
 /// * `match_type` – Whether this match is a file or directory.
-/// * `indices` – Optional list of character indices that matched the query.
-///   These are only filled when the caller of [`run`] sets
-///   `options.compute_indices` to `true`. The indices vector follows the
-///   guidance from `nucleo::pattern::Pattern::indices`: they are
-///   unique and sorted in ascending order so that callers can use
-///   them directly for highlighting.
+/// * `indices` – Optional sorted, unique offsets into `path` in the requested
+///   [`IndexUnit`].
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct FileMatch {
     pub score: u32,
@@ -102,12 +99,20 @@ pub struct FileSearchSnapshot {
     pub walk_complete: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexUnit {
+    /// One position per grapheme cluster, used by the app-server protocol.
+    Grapheme,
+    /// Unicode scalar offsets, used by terminal highlighting.
+    Scalar,
+}
+
 #[derive(Debug, Clone)]
 pub struct FileSearchOptions {
     pub limit: NonZero<usize>,
     pub exclude: Vec<String>,
     pub threads: NonZero<usize>,
-    pub compute_indices: bool,
+    pub index_unit: Option<IndexUnit>,
     /// Toggle ignore-file processing in the walker.
     ///
     /// When enabled, `.gitignore` files are scoped by
@@ -126,7 +131,7 @@ impl Default for FileSearchOptions {
             exclude: Vec::new(),
             #[expect(clippy::unwrap_used)]
             threads: NonZero::new(2).unwrap(),
-            compute_indices: false,
+            index_unit: None,
             respect_gitignore: true,
         }
     }
@@ -171,7 +176,7 @@ pub fn create_session(
         limit,
         exclude,
         threads,
-        compute_indices,
+        index_unit,
         respect_gitignore,
     } = options;
 
@@ -199,7 +204,7 @@ pub fn create_session(
         search_directories,
         limit: limit.get(),
         threads: threads.get(),
-        compute_indices,
+        index_unit,
         respect_gitignore,
         cancelled,
         shutdown: Arc::new(AtomicBool::new(false)),
@@ -264,7 +269,7 @@ pub async fn run_main<T: Reporter>(
             limit,
             exclude,
             threads,
-            compute_indices,
+            index_unit: compute_indices.then_some(IndexUnit::Scalar),
             respect_gitignore: true,
         },
         /*cancel_flag*/ None,
@@ -342,7 +347,7 @@ struct SessionInner {
     search_directories: Vec<PathBuf>,
     limit: usize,
     threads: usize,
-    compute_indices: bool,
+    index_unit: Option<IndexUnit>,
     respect_gitignore: bool,
     cancelled: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
@@ -493,7 +498,7 @@ fn matcher_worker(
 ) -> anyhow::Result<()> {
     const TICK_TIMEOUT_MS: u64 = 10;
     let config = Config::DEFAULT.match_paths();
-    let mut indices_matcher = inner.compute_indices.then(|| Matcher::new(config.clone()));
+    let mut indices_matcher = inner.index_unit.map(|_| Matcher::new(config.clone()));
     let cancel_requested = || inner.cancelled.load(Ordering::Relaxed);
     let shutdown_requested = || inner.shutdown.load(Ordering::Relaxed);
 
@@ -561,6 +566,22 @@ fn matcher_worker(
                                 let _ = pattern.indices(haystack, indices_matcher, &mut idx_vec);
                                 idx_vec.sort_unstable();
                                 idx_vec.dedup();
+                                if inner.index_unit == Some(IndexUnit::Scalar) {
+                                    let mut graphemes = idx_vec.into_iter().peekable();
+                                    let mut scalar_indices = Vec::new();
+                                    let mut scalar_start = 0;
+                                    for (grapheme_index, grapheme) in relative_path
+                                        .graphemes(true)
+                                        .enumerate()
+                                    {
+                                        let scalar_end = scalar_start + grapheme.chars().count() as u32;
+                                        if graphemes.next_if_eq(&(grapheme_index as u32)).is_some() {
+                                            scalar_indices.extend(scalar_start..scalar_end);
+                                        }
+                                        scalar_start = scalar_end;
+                                    }
+                                    idx_vec = scalar_indices;
+                                }
                                 Some(idx_vec)
                             } else {
                                 None
@@ -965,7 +986,7 @@ mod tests {
             limit: NonZero::new(20).unwrap(),
             exclude: Vec::new(),
             threads: NonZero::new(2).unwrap(),
-            compute_indices: false,
+            index_unit: None,
             respect_gitignore: true,
         };
         let results = run(
@@ -987,6 +1008,35 @@ mod tests {
     }
 
     #[test]
+    fn highlight_indices_cover_unicode_graphemes_in_scalar_offsets() {
+        let root = TempDir::new().unwrap();
+        let parent = Path::new("e\u{301}");
+        let path = parent.join("👩‍💻target.txt");
+        fs::create_dir(root.path().join(parent)).unwrap();
+        fs::write(root.path().join(&path), "").unwrap();
+
+        for (query, expected) in [
+            ("target", vec![6, 7, 8, 9, 10, 11]),
+            ("e👩t", vec![0, 1, 3, 4, 5, 6]),
+        ] {
+            let result = run(
+                query,
+                vec![root.path().to_path_buf()],
+                FileSearchOptions {
+                    index_unit: Some(IndexUnit::Scalar),
+                    ..Default::default()
+                },
+                /*cancel_flag*/ None,
+            )
+            .unwrap();
+            let [matched] = result.matches.as_slice() else {
+                panic!("expected one match for {query}");
+            };
+            assert_eq!((&matched.path, &matched.indices), (&path, &Some(expected)));
+        }
+    }
+
+    #[test]
     fn run_returns_directory_matches_for_query() {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir_all(dir.path().join("docs/guides")).unwrap();
@@ -1000,7 +1050,7 @@ mod tests {
                 limit: NonZero::new(20).unwrap(),
                 exclude: Vec::new(),
                 threads: NonZero::new(2).unwrap(),
-                compute_indices: false,
+                index_unit: None,
                 respect_gitignore: true,
             },
             /*cancel_flag*/ None,
@@ -1042,7 +1092,7 @@ mod tests {
         let cancel_flag = Arc::new(AtomicBool::new(true));
         let search_dir = dir.path().to_path_buf();
         let options = FileSearchOptions {
-            compute_indices: false,
+            index_unit: None,
             ..Default::default()
         };
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1091,7 +1141,7 @@ mod tests {
                 limit: NonZero::new(20).unwrap(),
                 exclude: Vec::new(),
                 threads: NonZero::new(2).unwrap(),
-                compute_indices: false,
+                index_unit: None,
                 respect_gitignore: true,
             },
             /*cancel_flag*/ None,
@@ -1111,7 +1161,7 @@ mod tests {
                 limit: NonZero::new(20).unwrap(),
                 exclude: Vec::new(),
                 threads: NonZero::new(2).unwrap(),
-                compute_indices: false,
+                index_unit: None,
                 respect_gitignore: true,
             },
             /*cancel_flag*/ None,
@@ -1155,7 +1205,7 @@ mod tests {
                 limit: NonZero::new(20).unwrap(),
                 exclude: Vec::new(),
                 threads: NonZero::new(2).unwrap(),
-                compute_indices: false,
+                index_unit: None,
                 respect_gitignore: true,
             },
             /*cancel_flag*/ None,
@@ -1175,7 +1225,7 @@ mod tests {
                 limit: NonZero::new(20).unwrap(),
                 exclude: Vec::new(),
                 threads: NonZero::new(2).unwrap(),
-                compute_indices: false,
+                index_unit: None,
                 respect_gitignore: true,
             },
             /*cancel_flag*/ None,
@@ -1195,7 +1245,7 @@ mod tests {
                 limit: NonZero::new(20).unwrap(),
                 exclude: Vec::new(),
                 threads: NonZero::new(2).unwrap(),
-                compute_indices: false,
+                index_unit: None,
                 respect_gitignore: true,
             },
             /*cancel_flag*/ None,

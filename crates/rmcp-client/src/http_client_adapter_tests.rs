@@ -30,6 +30,103 @@ fn protocol_headers_preserve_utf8_values() {
     );
 }
 
+#[tokio::test]
+async fn reply_post_responses_cannot_resolve_our_pending_request() -> anyhow::Result<()> {
+    use std::sync::Arc;
+
+    use rmcp::model::JsonRpcMessage;
+    use rmcp::transport::streamable_http_client::StreamableHttpClient;
+    use rmcp::transport::streamable_http_client::StreamableHttpPostResponse;
+    use ruxex_exec_server::RouteAwareHttpClient;
+    use ruxex_http_client::HttpClientFactory;
+    use ruxex_http_client::OutboundProxyPolicy;
+    use serde_json::json;
+    use wiremock::Mock;
+    use wiremock::MockServer;
+    use wiremock::ResponseTemplate;
+    use wiremock::matchers::method;
+
+    let rejection = json!({
+        "jsonrpc": "2.0", "id": 7,
+        "error": {"code": -32600, "message": "unknown request"},
+    });
+    let server = MockServer::start().await;
+    for (path, response) in [
+        (
+            "/reject",
+            ResponseTemplate::new(409).set_body_json(&rejection),
+        ),
+        (
+            "/json",
+            ResponseTemplate::new(200).set_body_json(&rejection),
+        ),
+        (
+            "/sse",
+            ResponseTemplate::new(200).set_body_raw(
+                format!("event: message\ndata: {rejection}\n\n"),
+                "text/event-stream",
+            ),
+        ),
+        ("/ack", ResponseTemplate::new(202)),
+        ("/empty", ResponseTemplate::new(204)),
+    ] {
+        Mock::given(method("POST"))
+            .and(wiremock::matchers::path(path))
+            .respond_with(response)
+            .mount(&server)
+            .await;
+    }
+    let adapter = super::StreamableHttpClientAdapter::new(
+        Arc::new(RouteAwareHttpClient::new(HttpClientFactory::new(
+            OutboundProxyPolicy::ReqwestDefault,
+        ))),
+        HeaderMap::new(),
+        /*has_configured_headers*/ false,
+        StreamableHttpRedirectMode::Legacy,
+        Arc::default(),
+    );
+    let post = |path: &str, message| {
+        adapter.post_message(
+            format!("{}{path}", server.uri()).into(),
+            message,
+            Some("same-session".into()),
+            /*auth_token*/ None,
+            Default::default(),
+        )
+    };
+    let reply: rmcp::model::ClientJsonRpcMessage = serde_json::from_value(json!({
+        "jsonrpc": "2.0", "id": 7, "result": {"action": "accept"},
+    }))?;
+    let (request, rejected, json_response, sse) = tokio::join!(
+        post(
+            "/reject",
+            serde_json::from_value(json!({
+                "jsonrpc": "2.0", "id": 7, "method": "ping",
+            }))?
+        ),
+        post("/reject", reply.clone()),
+        post("/json", reply.clone()),
+        post("/sse", reply.clone()),
+    );
+    let StreamableHttpPostResponse::Json(error @ JsonRpcMessage::Error(_), _) = request? else {
+        anyhow::bail!("request lost its JSON-RPC error");
+    };
+    assert_eq!(serde_json::to_value(error)?, rejection);
+    assert!(
+        [rejected.is_err(), json_response.is_err(), sse.is_err()]
+            .into_iter()
+            .all(|rejected| rejected),
+        "response bodies to a reply POST must not be dispatched"
+    );
+    for path in ["/ack", "/empty"] {
+        assert!(matches!(
+            post(path, reply.clone()).await?,
+            StreamableHttpPostResponse::Accepted
+        ));
+    }
+    Ok(())
+}
+
 #[test]
 fn legacy_configured_headers_follow_redirects() {
     assert_eq!(
