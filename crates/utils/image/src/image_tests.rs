@@ -22,6 +22,69 @@ fn image_bytes(image: &ImageBuffer<Rgba<u8>, Vec<u8>>, format: ImageFormat) -> V
     encoded.into_inner()
 }
 
+fn noisy_image(size: u32) -> ImageBuffer<Rgba<u8>, Vec<u8>> {
+    let mut state = 0x1234_5678_u32;
+    ImageBuffer::from_fn(size, size, |_, _| {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        Rgba([state as u8, (state >> 8) as u8, (state >> 16) as u8, 255])
+    })
+}
+
+#[test]
+fn byte_budget_keeps_under_limit_image_unchanged() {
+    let image = ImageBuffer::from_pixel(64, 32, Rgba([10u8, 20, 30, 255]));
+    let bytes = image_bytes(&image, ImageFormat::Png);
+    let url = data_url_from_bytes("image/png", &bytes);
+
+    let encoded = load_data_url_for_prompt_with_byte_limit(
+        &url,
+        PromptImageMode::ORIGINAL_DETAIL,
+        Some(bytes.len() + 1),
+    )
+    .expect("image under byte budget should pass through");
+
+    assert_eq!(encoded.bytes.as_ref(), bytes);
+    assert_eq!((encoded.width, encoded.height), (64, 32));
+}
+
+#[test]
+fn byte_budget_resizes_until_encoded_bytes_fit() {
+    for format in [ImageFormat::Png, ImageFormat::Jpeg, ImageFormat::WebP] {
+        let image = noisy_image(512);
+        let bytes = image_bytes(&image, format);
+        let mime = format_to_mime(format);
+        let url = data_url_from_bytes(&mime, &bytes);
+
+        let encoded = load_data_url_for_prompt_with_byte_limit(
+            &url,
+            PromptImageMode::ORIGINAL_DETAIL,
+            Some(50_000),
+        )
+        .expect("image should resize to fit byte budget");
+
+        assert!(encoded.bytes.len() <= 50_000);
+        assert!(encoded.width < 512 || encoded.height < 512);
+        assert_eq!(
+            image::guess_format(&encoded.bytes).expect("valid encoded image"),
+            format
+        );
+    }
+}
+
+#[test]
+fn byte_budget_reports_unfit_minimum_image() {
+    let image = noisy_image(16);
+    let bytes = image_bytes(&image, ImageFormat::Png);
+    let url = data_url_from_bytes("image/png", &bytes);
+
+    assert!(matches!(
+        load_data_url_for_prompt_with_byte_limit(&url, PromptImageMode::ORIGINAL_DETAIL, Some(1),),
+        Err(ImageProcessingError::ImageExceedsByteLimit { max: 1, .. })
+    ));
+}
+
 fn image_bytes_with_metadata(
     image: &ImageBuffer<Rgba<u8>, Vec<u8>>,
     format: ImageFormat,

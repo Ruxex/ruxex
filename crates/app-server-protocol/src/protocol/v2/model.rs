@@ -63,6 +63,7 @@ pub struct ModelProviderCapabilitiesReadResponse {
     pub external_web_access: bool,
     pub history_notes: bool,
     pub remote_compaction: RemoteCompactionSupport,
+    pub max_image_bytes: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default, JsonSchema, TS)]

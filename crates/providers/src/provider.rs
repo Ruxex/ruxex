@@ -1612,6 +1612,7 @@ impl ProviderRuntime for ResponsesModelProvider {
             standalone_web_search: self.info.supports_standalone_web_search,
             websocket: self.info.supports_websockets,
             supports_tool_strict_mode: self.info.supports_tool_strict_mode,
+            max_image_bytes: self.info.max_image_bytes,
             remote_compaction,
             ..ProviderCapabilities::default()
         }
@@ -1768,6 +1769,23 @@ mod tests {
         );
 
         assert!(!ruxex_model_provider::ModelProvider::capabilities(&provider).web_search);
+    }
+
+    #[test]
+    fn configured_provider_advertises_max_image_bytes() {
+        let provider = ResponsesModelProvider::new(
+            ModelProviderInfo {
+                max_image_bytes: Some(1_500_000),
+                ..ModelProviderInfo::create_responses_provider(None)
+            },
+            /*credential_manager*/ None,
+            HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
+        );
+
+        assert_eq!(
+            ruxex_model_provider::ModelProvider::capabilities(&provider).max_image_bytes,
+            Some(1_500_000)
+        );
     }
 
     #[test]
@@ -1977,6 +1995,7 @@ mod tests {
             supports_websockets: false,
             supports_standalone_web_search: false,
             supports_tool_strict_mode: false,
+            max_image_bytes: None,
         }
     }
 

@@ -163,26 +163,7 @@ impl ConfigRequestProcessor {
         let _config = self.load_latest_config(/*fallback_cwd*/ None).await?;
         let provider = self.thread_manager.model_provider();
         let capabilities = provider.capabilities();
-        Ok(ModelProviderCapabilitiesReadResponse {
-            model_listing: capabilities.model_listing,
-            api_key_model_discovery: capabilities.api_key_model_discovery,
-            command_auth: capabilities.command_auth,
-            streaming: capabilities.streaming,
-            websocket: capabilities.websocket,
-            usage: capabilities.usage,
-            interactive_login: capabilities.interactive_login,
-            namespace_tools: capabilities.namespace_tools,
-            web_search: capabilities.web_search,
-            standalone_web_search: capabilities.standalone_web_search,
-            external_web_access: capabilities.external_web_access,
-            history_notes: capabilities.history_notes,
-            remote_compaction: match capabilities.remote_compaction {
-                ruxex_model_provider::RemoteCompactionSupport::Unsupported => {
-                    RemoteCompactionSupport::Unsupported
-                }
-                ruxex_model_provider::RemoteCompactionSupport::V2 => RemoteCompactionSupport::V2,
-            },
-        })
+        Ok(model_provider_capabilities_read_response(capabilities))
     }
 
     pub(crate) async fn model_provider_read(
@@ -260,6 +241,48 @@ impl ConfigRequestProcessor {
             .await
             .map_err(map_error)?;
         Ok(response)
+    }
+}
+
+fn model_provider_capabilities_read_response(
+    capabilities: ruxex_model_provider::ProviderCapabilities,
+) -> ModelProviderCapabilitiesReadResponse {
+    ModelProviderCapabilitiesReadResponse {
+        model_listing: capabilities.model_listing,
+        api_key_model_discovery: capabilities.api_key_model_discovery,
+        command_auth: capabilities.command_auth,
+        streaming: capabilities.streaming,
+        websocket: capabilities.websocket,
+        usage: capabilities.usage,
+        interactive_login: capabilities.interactive_login,
+        namespace_tools: capabilities.namespace_tools,
+        web_search: capabilities.web_search,
+        standalone_web_search: capabilities.standalone_web_search,
+        external_web_access: capabilities.external_web_access,
+        history_notes: capabilities.history_notes,
+        max_image_bytes: capabilities.max_image_bytes,
+        remote_compaction: match capabilities.remote_compaction {
+            ruxex_model_provider::RemoteCompactionSupport::Unsupported => {
+                RemoteCompactionSupport::Unsupported
+            }
+            ruxex_model_provider::RemoteCompactionSupport::V2 => RemoteCompactionSupport::V2,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::model_provider_capabilities_read_response;
+    use ruxex_model_provider::ProviderCapabilities;
+
+    #[test]
+    fn model_provider_capabilities_read_returns_max_image_bytes() {
+        let response = model_provider_capabilities_read_response(ProviderCapabilities {
+            max_image_bytes: Some(1_500_000),
+            ..ProviderCapabilities::default()
+        });
+
+        assert_eq!(response.max_image_bytes, Some(1_500_000));
     }
 }
 

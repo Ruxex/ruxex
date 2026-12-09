@@ -639,6 +639,7 @@ mod tests {
             external_web_access: false,
             history_notes: false,
             remote_compaction: RemoteCompactionSupport::Unsupported,
+            max_image_bytes: None,
         };
 
         assert!(!model_listing_supported(Some(&capabilities)));

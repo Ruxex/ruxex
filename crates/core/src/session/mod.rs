@@ -198,6 +198,15 @@ use ruxex_model_provider::SharedModelProvider;
 use ruxex_protocol::error::Result as RuxexResult;
 use ruxex_protocol::error::RuxexErr;
 use ruxex_protocol::error::RuxexErrorDetails;
+
+fn provider_max_image_bytes(turn_context: &TurnContext) -> Option<usize> {
+    turn_context
+        .provider
+        .capabilities()
+        .max_image_bytes
+        .map(|limit| usize::try_from(limit).unwrap_or(usize::MAX))
+}
+
 mod code_mode_warning;
 pub(crate) mod context_window;
 mod daemon_recovery;
@@ -1525,6 +1534,7 @@ impl Session {
             &mut prepared_history,
             ImagePreparationMode::DetailBased,
             ImageResizeNoticeMode::Disabled,
+            provider_max_image_bytes(turn_context),
             &InlineAttachmentStore,
         ))
         .await;
@@ -2966,6 +2976,7 @@ impl Session {
             &mut items,
             image_preparation_mode,
             image_resize_notice_mode,
+            provider_max_image_bytes(turn_context),
             self.services.image_store.as_ref(),
         ))
         .await;

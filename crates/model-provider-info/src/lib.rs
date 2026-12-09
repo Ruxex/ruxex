@@ -155,6 +155,10 @@ pub struct ModelProviderInfo {
     /// Whether this provider accepts the Responses/Chat tool `strict` field.
     #[serde(default)]
     pub supports_tool_strict_mode: bool,
+    /// Maximum encoded image payload size in bytes, before Base64 encoding.
+    /// Omit this when the provider does not impose an image byte limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_image_bytes: Option<u64>,
 }
 
 /// The single provider configuration selected for one Ruxex runtime.
@@ -401,6 +405,7 @@ pub fn create_responses_provider_with_base_url(
         supports_websockets: false,
         supports_standalone_web_search: false,
         supports_tool_strict_mode: false,
+        max_image_bytes: None,
     }
 }
 

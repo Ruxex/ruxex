@@ -23,7 +23,7 @@ use ruxex_utils_image::EncodedImage;
 use ruxex_utils_image::ImageProcessingError;
 use ruxex_utils_image::PromptImageMode;
 use ruxex_utils_image::data_url_from_bytes;
-use ruxex_utils_image::load_data_url_for_prompt;
+use ruxex_utils_image::load_data_url_for_prompt_with_byte_limit;
 use tracing::warn;
 
 pub(crate) const IMAGE_PROCESSING_ERROR_PLACEHOLDER: &str =
@@ -124,6 +124,9 @@ impl ImagePreparationError {
             ImagePreparationError::Processing(ImageProcessingError::ImageTooLarge { .. }) => {
                 IMAGE_TOO_LARGE_PLACEHOLDER
             }
+            ImagePreparationError::Processing(ImageProcessingError::ImageExceedsByteLimit {
+                ..
+            }) => IMAGE_TOO_LARGE_PLACEHOLDER,
             ImagePreparationError::Processing(_) => IMAGE_PROCESSING_ERROR_PLACEHOLDER,
         }
     }
@@ -133,6 +136,7 @@ pub(crate) async fn prepare_response_items(
     items: &mut Vec<ResponseItem>,
     mode: ImagePreparationMode,
     resize_notice_mode: ImageResizeNoticeMode,
+    max_image_bytes: Option<usize>,
     image_store: &dyn AttachmentStore,
 ) -> Vec<ImagePreparationMetadata> {
     let mut metadata = Vec::new();
@@ -157,6 +161,7 @@ pub(crate) async fn prepare_response_items(
                     },
                     &mut metadata,
                     mode,
+                    max_image_bytes,
                     image_store,
                 )
                 .await;
@@ -174,6 +179,7 @@ pub(crate) async fn prepare_response_items(
                     resize_notice_mode,
                     &mut metadata,
                     mode,
+                    max_image_bytes,
                     image_store,
                 )
                 .await
@@ -187,6 +193,7 @@ pub(crate) async fn prepare_response_items(
                     resize_notice_mode,
                     &mut metadata,
                     mode,
+                    max_image_bytes,
                     image_store,
                 )
                 .await
@@ -222,6 +229,7 @@ async fn prepare_tool_output(
     resize_notice_mode: ImageResizeNoticeMode,
     metadata: &mut Vec<ImagePreparationMetadata>,
     mode: ImagePreparationMode,
+    max_image_bytes: Option<usize>,
     image_store: &dyn AttachmentStore,
 ) -> Option<ImageResizeNotice> {
     let content = output.content_items_mut()?;
@@ -234,6 +242,7 @@ async fn prepare_tool_output(
         resize_notice_mode,
         metadata,
         mode,
+        max_image_bytes,
         image_store,
     )
     .await;
@@ -253,6 +262,7 @@ async fn prepare_message_content(
     resize_notice_mode: ImageResizeNoticeMode,
     metadata: &mut Vec<ImagePreparationMetadata>,
     mode: ImagePreparationMode,
+    max_image_bytes: Option<usize>,
     image_store: &dyn AttachmentStore,
 ) -> Vec<ResizedImage> {
     // File-backed images are already prepared and pass through while retaining their positions in
@@ -266,7 +276,17 @@ async fn prepare_message_content(
     for item in items {
         if let ContentItem::InputImage { image, detail } = item.content_mut() {
             image_number += 1;
-            match prepare_image(image, detail, origin, metadata, mode, image_store).await {
+            match prepare_image(
+                image,
+                detail,
+                origin,
+                metadata,
+                mode,
+                max_image_bytes,
+                image_store,
+            )
+            .await
+            {
                 Ok(Some(resize)) if resize_notice_mode == ImageResizeNoticeMode::Enabled => {
                     resized_images.push(ResizedImage {
                         image_number,
@@ -297,6 +317,7 @@ async fn prepare_tool_output_content(
     resize_notice_mode: ImageResizeNoticeMode,
     metadata: &mut Vec<ImagePreparationMetadata>,
     mode: ImagePreparationMode,
+    max_image_bytes: Option<usize>,
     image_store: &dyn AttachmentStore,
 ) -> Vec<ResizedImage> {
     let image_count = items
@@ -308,7 +329,17 @@ async fn prepare_tool_output_content(
     for item in items {
         if let FunctionCallOutputContentItem::InputImage { image, detail } = item {
             image_number += 1;
-            match prepare_image(image, detail, origin, metadata, mode, image_store).await {
+            match prepare_image(
+                image,
+                detail,
+                origin,
+                metadata,
+                mode,
+                max_image_bytes,
+                image_store,
+            )
+            .await
+            {
                 Ok(Some(resize)) if resize_notice_mode == ImageResizeNoticeMode::Enabled => {
                     resized_images.push(ResizedImage {
                         image_number,
@@ -350,12 +381,13 @@ async fn prepare_image(
     origin: ImageOrigin<'_>,
     metadata: &mut Vec<ImagePreparationMetadata>,
     mode: ImagePreparationMode,
+    max_image_bytes: Option<usize>,
     image_store: &dyn AttachmentStore,
 ) -> Result<Option<PreparedImageResize>, ImagePreparationError> {
     let ImageReference::Inline { image_url } = image else {
         return Ok(None);
     };
-    let Some(prepared) = resize_image(image_url, detail, mode)? else {
+    let Some(prepared) = resize_image(image_url, detail, mode, max_image_bytes)? else {
         return Ok(None);
     };
     metadata.push(prepared.metadata(origin));
@@ -383,6 +415,7 @@ pub(crate) fn resize_image(
     image_url: &str,
     detail: &mut Option<ImageDetail>,
     mode: ImagePreparationMode,
+    max_image_bytes: Option<usize>,
 ) -> Result<Option<PreparedInlineImage>, ImagePreparationError> {
     if is_remote_image_url(image_url) {
         return Err(ImagePreparationError::RemoteUrlUnsupported);
@@ -407,7 +440,7 @@ pub(crate) fn resize_image(
             Some(ImageDetail::Low) => (ImageDetailSetting::Low, PromptImageMode::LOW_DETAIL),
         },
     };
-    let encoded = load_data_url_for_prompt(image_url, image_mode)?;
+    let encoded = load_data_url_for_prompt_with_byte_limit(image_url, image_mode, max_image_bytes)?;
     let resize = ((encoded.source_width, encoded.source_height) != (encoded.width, encoded.height))
         .then_some(PreparedImageResize {
             source_width: encoded.source_width,

@@ -14,8 +14,10 @@ use ruxex_attachment_store::InlineAttachmentStore;
 use ruxex_attachment_store::ResolveFuture;
 use ruxex_attachment_store::ResolveRequest;
 use ruxex_attachment_store::UploadFuture;
+use ruxex_protocol::models::ContentItem;
 use ruxex_protocol::models::ContentItemKind;
 use ruxex_protocol::models::FunctionCallOutputBody;
+use ruxex_protocol::models::FunctionCallOutputContentItem;
 use ruxex_protocol::models::FunctionCallOutputPayload;
 use ruxex_protocol::models::ImageReference;
 use ruxex_protocol::models::InternalChatMessageMetadataPassthrough;
@@ -54,6 +56,21 @@ fn png_data_url(width: u32, height: u32) -> (String, Vec<u8>) {
         .expect("encode PNG");
     let bytes = encoded.into_inner();
     (data_url_from_bytes("image/png", &bytes), bytes)
+}
+
+fn noisy_png_data_url(size: u32) -> String {
+    let mut state = 0x1234_5678_u32;
+    let image = ImageBuffer::from_fn(size, size, |_, _| {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        Rgba([state as u8, (state >> 8) as u8, (state >> 16) as u8, 255])
+    });
+    let mut encoded = Cursor::new(Vec::new());
+    DynamicImage::ImageRgba8(image)
+        .write_to(&mut encoded, ImageFormat::Png)
+        .expect("encode noisy PNG");
+    data_url_from_bytes("image/png", &encoded.into_inner())
 }
 
 fn decoded_image(image_url: &str) -> (Vec<u8>, DynamicImage) {
@@ -103,6 +120,7 @@ async fn preparation_preserves_small_image_bytes_and_replaces_remote_urls() {
         &mut items,
         ImagePreparationMode::DetailBased,
         ImageResizeNoticeMode::Disabled,
+        None,
         &InlineAttachmentStore,
     )
     .await;
@@ -194,6 +212,7 @@ async fn detail_policies_apply_the_expected_budgets() {
             &mut items,
             ImagePreparationMode::DetailBased,
             ImageResizeNoticeMode::Disabled,
+            None,
             &InlineAttachmentStore,
         )
         .await;
@@ -247,6 +266,7 @@ async fn preparation_reports_tool_output_item_id() {
         &mut items,
         ImagePreparationMode::DetailBased,
         ImageResizeNoticeMode::Disabled,
+        None,
         &InlineAttachmentStore,
     )
     .await;
@@ -263,6 +283,109 @@ async fn preparation_reports_tool_output_item_id() {
             prepared_height: 32,
         }]
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn preparation_applies_provider_image_byte_cap_to_user_and_tool_images() {
+    let image_url = noisy_png_data_url(512);
+    let mut items = vec![
+        ResponseItem::Message {
+            id: None,
+            role: "user".to_string(),
+            content: vec![ContentItem::InputImage {
+                image: ImageReference::Inline {
+                    image_url: image_url.clone(),
+                },
+                detail: Some(ImageDetail::Original),
+            }],
+            phase: None,
+            internal_chat_message_metadata_passthrough: None,
+        },
+        ResponseItem::FunctionCallOutput {
+            id: None,
+            call_id: Some("call-image-cap".to_string()),
+            name: None,
+            namespace: None,
+            output: FunctionCallOutputPayload::from_content_items(vec![
+                FunctionCallOutputContentItem::InputImage {
+                    image: ImageReference::Inline { image_url },
+                    detail: Some(ImageDetail::Original),
+                },
+            ]),
+            internal_chat_message_metadata_passthrough: None,
+        },
+    ];
+
+    prepare_response_items(
+        &mut items,
+        ImagePreparationMode::DetailBased,
+        ImageResizeNoticeMode::Disabled,
+        Some(50_000),
+        &InlineAttachmentStore,
+    )
+    .await;
+
+    let ResponseItem::Message { content, .. } = &items[0] else {
+        panic!("expected user message");
+    };
+    let ContentItem::InputImage {
+        image: ImageReference::Inline { image_url },
+        ..
+    } = &content[0]
+    else {
+        panic!("expected user inline image");
+    };
+    assert!(decoded_image(image_url).0.len() <= 50_000);
+
+    let ResponseItem::FunctionCallOutput { output, .. } = &items[1] else {
+        panic!("expected tool output");
+    };
+    let [
+        FunctionCallOutputContentItem::InputImage {
+            image: ImageReference::Inline { image_url },
+            ..
+        },
+    ] = output.content_items().expect("tool content items")
+    else {
+        panic!("expected tool inline image");
+    };
+    assert!(decoded_image(image_url).0.len() <= 50_000);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn preparation_replaces_image_when_provider_byte_cap_cannot_be_met() {
+    let image_url = noisy_png_data_url(16);
+    let mut items = vec![ResponseItem::FunctionCallOutput {
+        id: None,
+        call_id: Some("call-impossible-cap".to_string()),
+        name: None,
+        namespace: None,
+        output: FunctionCallOutputPayload::from_content_items(vec![
+            FunctionCallOutputContentItem::InputImage {
+                image: ImageReference::Inline { image_url },
+                detail: Some(ImageDetail::Original),
+            },
+        ]),
+        internal_chat_message_metadata_passthrough: None,
+    }];
+
+    prepare_response_items(
+        &mut items,
+        ImagePreparationMode::DetailBased,
+        ImageResizeNoticeMode::Disabled,
+        Some(1),
+        &InlineAttachmentStore,
+    )
+    .await;
+
+    let ResponseItem::FunctionCallOutput { output, .. } = &items[0] else {
+        panic!("expected tool output");
+    };
+    assert!(matches!(
+        output.content_items().expect("tool content items"),
+        [FunctionCallOutputContentItem::InputText { text }]
+            if text == IMAGE_TOO_LARGE_PLACEHOLDER
+    ));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -283,6 +406,7 @@ async fn upload_failure_keeps_resized_image_inline() {
         &mut items,
         ImagePreparationMode::DetailBased,
         ImageResizeNoticeMode::Disabled,
+        None,
         &FailingAttachmentStore,
     )
     .await;
@@ -383,6 +507,7 @@ async fn resize_notices_count_file_backed_images_and_skip_failed_images() {
         &mut items,
         ImagePreparationMode::DetailBased,
         ImageResizeNoticeMode::Enabled,
+        None,
         &InlineAttachmentStore,
     )
     .await;
@@ -570,6 +695,7 @@ async fn preparation_replaces_only_failed_tool_images_and_preserves_metadata() {
         &mut items,
         ImagePreparationMode::DetailBased,
         ImageResizeNoticeMode::Disabled,
+        None,
         &InlineAttachmentStore,
     )
     .await;

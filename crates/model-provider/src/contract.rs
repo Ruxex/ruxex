@@ -54,6 +54,8 @@ pub struct ProviderCapabilities {
     pub external_web_access: bool,
     pub history_notes: bool,
     pub remote_compaction: RemoteCompactionSupport,
+    /// Maximum encoded image payload size in bytes, before Base64 encoding.
+    pub max_image_bytes: Option<u64>,
 }
 
 impl Default for ProviderCapabilities {
@@ -73,6 +75,7 @@ impl Default for ProviderCapabilities {
             external_web_access: true,
             history_notes: false,
             remote_compaction: RemoteCompactionSupport::Unsupported,
+            max_image_bytes: None,
         }
     }
 }

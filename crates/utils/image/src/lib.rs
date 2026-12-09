@@ -88,6 +88,7 @@ impl PromptImageMode {
     });
 }
 
+#[derive(Clone)]
 struct ImageMetadata {
     icc_profile: Option<Vec<u8>>,
     exif: Option<Vec<u8>>,
@@ -129,6 +130,15 @@ fn load_for_prompt_bytes_uncached(
     path: &Path,
     file_bytes: Vec<u8>,
     mode: PromptImageMode,
+) -> Result<EncodedImage, ImageProcessingError> {
+    load_for_prompt_bytes_uncached_with_byte_limit(path, file_bytes, mode, None)
+}
+
+fn load_for_prompt_bytes_uncached_with_byte_limit(
+    path: &Path,
+    file_bytes: Vec<u8>,
+    mode: PromptImageMode,
+    max_encoded_bytes: Option<usize>,
 ) -> Result<EncodedImage, ImageProcessingError> {
     let path_buf = path.to_path_buf();
     (move || {
@@ -183,6 +193,7 @@ fn load_for_prompt_bytes_uncached(
             PromptImageMode::ResizeToFit | PromptImageMode::Original => None,
         };
 
+        let metadata_for_budget = metadata.clone();
         let encoded = if let Some((prepared_width, prepared_height, resized)) = target_dimensions {
             let target_format = format
                 .filter(|format| can_preserve_source_bytes(*format))
@@ -222,7 +233,55 @@ fn load_for_prompt_bytes_uncached(
             }
         };
 
-        Ok(encoded)
+        let Some(max_encoded_bytes) = max_encoded_bytes else {
+            return Ok(encoded);
+        };
+        if encoded.bytes.len() <= max_encoded_bytes {
+            return Ok(encoded);
+        }
+
+        let target_format = format
+            .filter(|format| can_preserve_source_bytes(*format))
+            .unwrap_or(ImageFormat::Png);
+        let mut width = encoded.width;
+        let mut height = encoded.height;
+        let mut current = if (width, height) == (dynamic.width(), dynamic.height()) {
+            dynamic
+        } else {
+            dynamic.resize_exact(width, height, FilterType::Triangle)
+        };
+        let mut current_size = encoded.bytes.len();
+        for _ in 0..32 {
+            let ratio = (max_encoded_bytes as f64 / current_size as f64).sqrt() * 0.85;
+            let next_width = ((f64::from(width) * ratio).floor() as u32).max(1);
+            let next_height = ((f64::from(height) * ratio).floor() as u32).max(1);
+            if (next_width, next_height) == (width, height) {
+                return Err(ImageProcessingError::ImageExceedsByteLimit {
+                    size: current_size,
+                    max: max_encoded_bytes,
+                });
+            }
+            width = next_width;
+            height = next_height;
+            current = current.resize_exact(width, height, FilterType::Triangle);
+            let (bytes, output_format) =
+                encode_image(&current, target_format, metadata_for_budget.clone())?;
+            if bytes.len() <= max_encoded_bytes {
+                return Ok(EncodedImage {
+                    bytes: bytes.into(),
+                    mime: format_to_mime(output_format),
+                    source_width: encoded.source_width,
+                    source_height: encoded.source_height,
+                    width,
+                    height,
+                });
+            }
+            current_size = bytes.len();
+        }
+        Err(ImageProcessingError::ImageExceedsByteLimit {
+            size: current_size,
+            max: max_encoded_bytes,
+        })
     })()
 }
 
@@ -250,14 +309,28 @@ pub fn load_data_url_for_prompt(
     image_url: &str,
     mode: PromptImageMode,
 ) -> Result<EncodedImage, ImageProcessingError> {
-    load_data_url_for_prompt_with(image_url, mode, load_for_prompt_bytes)
+    load_data_url_for_prompt_with(image_url, mode, |path, bytes, mode| {
+        load_for_prompt_bytes(path, bytes, mode)
+    })
+}
+
+pub fn load_data_url_for_prompt_with_byte_limit(
+    image_url: &str,
+    mode: PromptImageMode,
+    max_encoded_bytes: Option<usize>,
+) -> Result<EncodedImage, ImageProcessingError> {
+    load_data_url_for_prompt_with(image_url, mode, move |path, bytes, mode| {
+        load_for_prompt_bytes_uncached_with_byte_limit(path, bytes, mode, max_encoded_bytes)
+    })
 }
 
 pub fn load_data_url_for_prompt_uncached(
     image_url: &str,
     mode: PromptImageMode,
 ) -> Result<EncodedImage, ImageProcessingError> {
-    load_data_url_for_prompt_with(image_url, mode, load_for_prompt_bytes_uncached)
+    load_data_url_for_prompt_with(image_url, mode, |path, bytes, mode| {
+        load_for_prompt_bytes_uncached(path, bytes, mode)
+    })
 }
 
 fn load_data_url_for_prompt_with(

@@ -33,6 +33,8 @@ pub enum ImageProcessingError {
         size: usize,
         max: usize,
     },
+    #[error("prepared image exceeds byte limit ({size} bytes; max {max} bytes)")]
+    ImageExceedsByteLimit { size: usize, max: usize },
 }
 
 impl ImageProcessingError {

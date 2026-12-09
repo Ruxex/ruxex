@@ -6,6 +6,26 @@ use std::num::NonZeroU64;
 use tempfile::tempdir;
 
 #[test]
+fn model_provider_defaults_max_image_bytes_to_none() {
+    let provider = ModelProviderInfo::create_responses_provider(/*base_url*/ None);
+
+    assert_eq!(provider.max_image_bytes, None);
+}
+
+#[test]
+fn model_provider_deserializes_max_image_bytes() {
+    let provider: ModelProviderInfo = toml::from_str(
+        r#"
+name = "Limited provider"
+max_image_bytes = 1500000
+"#,
+    )
+    .unwrap();
+
+    assert_eq!(provider.max_image_bytes, Some(1_500_000));
+}
+
+#[test]
 fn test_api_provider_applies_current_managed_residency() {
     let info = ModelProviderInfo {
         http_headers: Some(maplit::hashmap! {
@@ -78,6 +98,7 @@ base_url = "http://localhost:11434/v1"
         supports_websockets: false,
         supports_standalone_web_search: false,
         supports_tool_strict_mode: false,
+        max_image_bytes: None,
     };
 
     let provider: ModelProviderInfo = toml::from_str(azure_provider_toml).unwrap();
@@ -113,6 +134,7 @@ query_params = { api-version = "2025-04-01-preview" }
         supports_websockets: false,
         supports_standalone_web_search: false,
         supports_tool_strict_mode: false,
+        max_image_bytes: None,
     };
 
     let provider: ModelProviderInfo = toml::from_str(azure_provider_toml).unwrap();
@@ -152,6 +174,7 @@ supports_standalone_web_search = true
         supports_websockets: false,
         supports_standalone_web_search: true,
         supports_tool_strict_mode: false,
+        max_image_bytes: None,
     };
 
     let provider: ModelProviderInfo = toml::from_str(azure_provider_toml).unwrap();

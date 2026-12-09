@@ -25,6 +25,14 @@
     "interactiveLogin": {
       "type": "boolean"
     },
+    "maxImageBytes": {
+      "format": "uint64",
+      "minimum": 0.0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
     "modelListing": {
       "type": "boolean"
     },
