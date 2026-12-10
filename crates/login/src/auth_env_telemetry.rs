@@ -69,6 +69,7 @@ mod tests {
             supports_websockets: false,
             supports_standalone_web_search: false,
             supports_tool_strict_mode: false,
+            max_image_bytes: None,
         };
 
         let telemetry = collect_auth_env_telemetry(&provider, /*api_key_env_enabled*/ false);
